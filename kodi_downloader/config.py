@@ -17,6 +17,9 @@ class AppConfig:
     plugin_timeout_seconds: int = 45
     max_concurrent_segment_downloads: int = 4
     verify_ssl: bool = True
+    auto_check_updates: bool = True
+    auto_install_updates: bool = True
+    update_check_interval_minutes: int = 360
 
     @classmethod
     def default(cls, data_dir: Path | None = None) -> "AppConfig":
@@ -50,6 +53,18 @@ class ConfigStore:
                         )
                     ),
                     verify_ssl=bool(raw.get("verify_ssl", default.verify_ssl)),
+                    auto_check_updates=bool(
+                        raw.get("auto_check_updates", default.auto_check_updates)
+                    ),
+                    auto_install_updates=bool(
+                        raw.get("auto_install_updates", default.auto_install_updates)
+                    ),
+                    update_check_interval_minutes=int(
+                        raw.get(
+                            "update_check_interval_minutes",
+                            default.update_check_interval_minutes,
+                        )
+                    ),
                 )
             except Exception:
                 pass

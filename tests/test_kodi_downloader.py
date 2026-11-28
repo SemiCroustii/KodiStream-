@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import io
 import json
 import tempfile
 import threading
@@ -12,10 +15,11 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from kodi_downloader.addon_meta import parse_addon_xml
+from kodi_downloader.addon_meta import compare_versions, is_newer_version, parse_addon_xml
 from kodi_downloader.downloader import DownloadManager
 from kodi_downloader.paths import sanitize_filename, translate_special_path
 from kodi_downloader.plugins import AddonInstallError, PluginManager
+from kodi_downloader.repositories import RepositoryError, RepositoryManager
 from kodi_downloader.runner import PluginRunner
 from kodi_downloader.server import create_server
 
@@ -508,6 +512,247 @@ xbmcplugin.endOfDirectory(int(sys.argv[1]))
             Path(final2["output_path"]).read_bytes(),
             _MockMediaHandler.seg1 + _MockMediaHandler.seg2,
         )
+
+    def test_version_comparison(self) -> None:
+        self.assertEqual(compare_versions("1.1.209", "1.1.99"), 1)
+        self.assertEqual(compare_versions("2.0.0", "2.0.0~alpha1"), 1)
+        self.assertEqual(compare_versions("5.1.140+matrix.1", "5.1.140"), 1)
+        self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
+        self.assertTrue(is_newer_version("1.2.0", "1.0.9"))
+        self.assertFalse(is_newer_version("1.0.9", "1.2.0"))
+
+    def test_repository_install_dependencies_and_auto_updates(self) -> None:
+        def _build_zip(files: dict[str, str]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for rel, content in files.items():
+                    zf.writestr(rel, content)
+            return buf.getvalue()
+
+        server_holder: dict = {"port": 0, "plugin_version": "1.0.0", "bad_md5": False}
+
+        def _make_addons_xml(plugin_ver: str) -> bytes:
+            xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<addons>
+  <addon id="script.module.repodep" name="Repo Dep" version="1.0.0" provider-name="QA">
+    <extension point="xbmc.python.module" library="lib"/>
+  </addon>
+  <addon id="plugin.video.repotest" name="Repo Video Test" version="{plugin_ver}" provider-name="QA">
+    <requires>
+      <import addon="xbmc.python" version="3.0.0"/>
+      <import addon="script.module.repodep" version="1.0.0"/>
+    </requires>
+    <extension point="xbmc.python.pluginsource" library="default.py">
+      <provides>video</provides>
+    </extension>
+    <extension point="xbmc.addon.metadata">
+      <summary lang="en">Repo test plugin v{plugin_ver}</summary>
+    </extension>
+  </addon>
+</addons>"""
+            return gzip.compress(xml.encode("utf-8"), mtime=0)
+
+        dep_zip = _build_zip(
+            {
+                "script.module.repodep/addon.xml": (
+                    '<addon id="script.module.repodep" name="Repo Dep" version="1.0.0" provider-name="QA">'
+                    '<extension point="xbmc.python.module" library="lib"/></addon>'
+                ),
+                "script.module.repodep/lib/repodep.py": "VALUE = 'from_repo_dep'\n",
+            }
+        )
+        plug_v1_zip = _build_zip(
+            {
+                "plugin.video.repotest/addon.xml": (
+                    '<addon id="plugin.video.repotest" name="Repo Video Test" version="1.0.0" provider-name="QA">'
+                    '<requires><import addon="script.module.repodep" version="1.0.0"/></requires>'
+                    '<extension point="xbmc.python.pluginsource" library="default.py"><provides>video</provides></extension>'
+                    "</addon>"
+                ),
+                "plugin.video.repotest/default.py": (
+                    "import sys, xbmcgui, xbmcplugin, repodep\n"
+                    "li = xbmcgui.ListItem(label=f'v1:{repodep.VALUE}')\n"
+                    "xbmcplugin.addDirectoryItem(int(sys.argv[1]), 'http://example.com/v1.mp4', li, isFolder=False)\n"
+                    "xbmcplugin.endOfDirectory(int(sys.argv[1]))\n"
+                ),
+            }
+        )
+        plug_v2_zip = _build_zip(
+            {
+                "plugin.video.repotest/addon.xml": (
+                    '<addon id="plugin.video.repotest" name="Repo Video Test" version="1.2.0" provider-name="QA">'
+                    '<requires><import addon="script.module.repodep" version="1.0.0"/></requires>'
+                    '<extension point="xbmc.python.pluginsource" library="default.py"><provides>video</provides></extension>'
+                    "</addon>"
+                ),
+                "plugin.video.repotest/default.py": (
+                    "import sys, xbmcgui, xbmcplugin, repodep\n"
+                    "li = xbmcgui.ListItem(label=f'v2:{repodep.VALUE}')\n"
+                    "xbmcplugin.addDirectoryItem(int(sys.argv[1]), 'http://example.com/v2.mp4', li, isFolder=False)\n"
+                    "xbmcplugin.endOfDirectory(int(sys.argv[1]))\n"
+                ),
+            }
+        )
+
+        class _MockRepoHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                port = server_holder["port"]
+                if self.path == "/repo/zips/repository.mock/repository.mock-1.0.0.zip":
+                    repo_zip = _build_zip(
+                        {
+                            "repository.mock/addon.xml": f"""<?xml version="1.0" encoding="UTF-8"?>
+<addon id="repository.mock" name="Mock Repo" version="1.0.0" provider-name="QA">
+  <extension point="xbmc.addon.repository" name="Mock Repo">
+    <dir>
+      <info compressed="true">http://127.0.0.1:{port}/repo/addons.xml.gz</info>
+      <checksum>http://127.0.0.1:{port}/repo/addons.xml.gz.md5</checksum>
+      <datadir zip="true">http://127.0.0.1:{port}/repo/zips/</datadir>
+    </dir>
+  </extension>
+</addon>"""
+                        }
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(repo_zip)))
+                    self.end_headers()
+                    self.wfile.write(repo_zip)
+                    return
+
+                if self.path == "/repo/addons.xml.gz":
+                    payload = _make_addons_xml(server_holder["plugin_version"])
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                if self.path == "/repo/addons.xml.gz.md5":
+                    payload = _make_addons_xml(server_holder["plugin_version"])
+                    digest = (
+                        "0" * 32
+                        if server_holder["bad_md5"]
+                        else hashlib.md5(payload).hexdigest()
+                    ).encode("ascii")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(digest)))
+                    self.end_headers()
+                    self.wfile.write(digest)
+                    return
+
+                zips = {
+                    "/repo/zips/script.module.repodep/script.module.repodep-1.0.0.zip": dep_zip,
+                    "/repo/zips/plugin.video.repotest/plugin.video.repotest-1.0.0.zip": plug_v1_zip,
+                    "/repo/zips/plugin.video.repotest/plugin.video.repotest-1.2.0.zip": plug_v2_zip,
+                }
+                if self.path in zips:
+                    blob = zips[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+        repo_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockRepoHandler)
+        server_holder["port"] = repo_srv.server_address[1]
+        repo_thread = threading.Thread(target=repo_srv.serve_forever, daemon=True)
+        repo_thread.start()
+
+        app_srv = create_server("127.0.0.1", 0, data_dir=self.data_dir)
+        app_port = app_srv.server_address[1]
+        app_thread = threading.Thread(target=app_srv.serve_forever, daemon=True)
+        app_thread.start()
+
+        try:
+            # 1. Install repository .zip from URL
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{app_port}/api/repos",
+                data=json.dumps(
+                    {
+                        "zip_url": f"http://127.0.0.1:{server_holder['port']}/repo/zips/repository.mock/repository.mock-1.0.0.zip"
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                added = json.loads(resp.read().decode())
+            self.assertEqual(added["repositories"][0]["id"], "repository.mock")
+
+            # 2. Browse repo catalog (gzip + MD5 check)
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{app_port}/api/repos/repository.mock/addons?refresh=1"
+            ) as resp:
+                cat = json.loads(resp.read().decode())
+            self.assertEqual(len(cat["addons"]), 2)
+
+            # 3. Install plugin from repo -> automatically installs script.module.repodep dependency
+            req_inst = urllib.request.Request(
+                f"http://127.0.0.1:{app_port}/api/repos/install",
+                data=json.dumps({"addon_id": "plugin.video.repotest", "repo_id": "repository.mock"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_inst) as resp:
+                inst_res = json.loads(resp.read().decode())
+            installed_ids = {i["addon_id"] for i in inst_res["installed"]}
+            self.assertEqual(installed_ids, {"plugin.video.repotest", "script.module.repodep"})
+
+            # Persist a user setting on v1.0.0 to ensure updates preserve settings
+            app_srv.app_ctx.plugins.update_settings("plugin.video.repotest", {"user_pref": "keep_me"})
+
+            # Verify v1 runs and imports repodep
+            v1_run = app_srv.app_ctx.runner.run("plugin://plugin.video.repotest/")
+            self.assertEqual(v1_run.items[0]["label"], "v1:from_repo_dep")
+
+            # 4. Verify MD5 mismatch protection
+            server_holder["bad_md5"] = True
+            with self.assertRaises(RepositoryError):
+                app_srv.app_ctx.repos.refresh_repository("repository.mock")
+            server_holder["bad_md5"] = False
+
+            # 5. Bump remote version to 1.2.0 and test update detection + auto-apply
+            server_holder["plugin_version"] = "1.2.0"
+            req_chk = urllib.request.Request(
+                f"http://127.0.0.1:{app_port}/api/updates/check",
+                data=json.dumps({"refresh": True, "apply": False}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_chk) as resp:
+                chk = json.loads(resp.read().decode())
+            self.assertEqual(len(chk["available_updates"]), 1)
+            self.assertEqual(chk["available_updates"][0]["available_version"], "1.2.0")
+
+            # Auto-apply update
+            req_apply = urllib.request.Request(
+                f"http://127.0.0.1:{app_port}/api/updates/check",
+                data=json.dumps({"refresh": True, "apply": True}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_apply) as resp:
+                applied = json.loads(resp.read().decode())
+            self.assertEqual(applied["available_updates"], [])
+            self.assertEqual(applied["recent_updates"][0]["to_version"], "1.2.0")
+
+            # Confirm v1.2.0 runs and preserved user setting
+            v2_run = app_srv.app_ctx.runner.run("plugin://plugin.video.repotest/")
+            self.assertEqual(v2_run.items[0]["label"], "v2:from_repo_dep")
+            self.assertEqual(
+                app_srv.app_ctx.plugins.get_settings("plugin.video.repotest")["values"]["user_pref"],
+                "keep_me",
+            )
+        finally:
+            app_srv.shutdown()
+            app_srv.server_close()
+            repo_srv.shutdown()
+            repo_srv.server_close()
 
     @staticmethod
     def _wait_download(dm: DownloadManager, task_id: str, timeout: float = 10.0) -> dict:

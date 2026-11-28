@@ -2,6 +2,10 @@
   const state = {
     system: null,
     addons: [],
+    repositories: [],
+    activeRepoId: null,
+    activeRepoCatalog: [],
+    updates: null,
     currentAddonId: null,
     history: [], // [{ url, label, inputs }]
     currentDir: null,
@@ -41,6 +45,9 @@
     });
     if (viewName === "downloads") {
       loadDownloads();
+    } else if (viewName === "repos") {
+      loadRepositories();
+      loadUpdates();
     }
     if (syncHash) {
       updateUrlHash(viewName);
@@ -67,6 +74,8 @@
       if (addonId) params.set("addon", addonId);
       if (pluginUrl) params.set("url", pluginUrl);
       if (label) params.set("label", label);
+    } else if (viewName === "repos" && (extra.repoId || state.activeRepoId)) {
+      params.set("repo", extra.repoId ?? state.activeRepoId);
     }
     const qs = params.toString();
     const nextHash = `#/${viewName}${qs ? `?${qs}` : ""}`;
@@ -78,7 +87,7 @@
   async function restoreFromHash() {
     const raw = (window.location.hash || "#/browse").replace(/^#\/?/, "");
     const [routePart, queryPart] = raw.split("?", 2);
-    const viewName = ["browse", "direct", "downloads", "settings"].includes(routePart)
+    const viewName = ["browse", "repos", "direct", "downloads", "settings"].includes(routePart)
       ? routePart
       : "browse";
     const params = new URLSearchParams(queryPart || "");
@@ -92,6 +101,11 @@
         state.currentAddonId = addonId || pluginUrl.slice("plugin://".length).split("/")[0];
         renderAddons();
         await browseUrl(pluginUrl, label, [], false, false);
+      }
+    } else if (viewName === "repos") {
+      const repoId = params.get("repo");
+      if (repoId) {
+        await openRepositoryCatalog(repoId, false);
       }
     }
   }
@@ -108,6 +122,9 @@
     $("#cfg-timeout").value = data.config.plugin_timeout_seconds;
     $("#cfg-segments").value = data.config.max_concurrent_segment_downloads;
     $("#cfg-verify-ssl").checked = Boolean(data.config.verify_ssl);
+    $("#cfg-auto-check-updates").checked = Boolean(data.config.auto_check_updates);
+    $("#cfg-auto-install-updates").checked = Boolean(data.config.auto_install_updates);
+    $("#cfg-update-interval").value = data.config.update_check_interval_minutes || 360;
 
     $("#env-details").innerHTML = `
       <div><strong>OS:</strong> ${escapeHtml(data.os)} ${escapeHtml(data.os_release)}</div>
@@ -127,6 +144,9 @@
         plugin_timeout_seconds: Number($("#cfg-timeout").value) || 45,
         max_concurrent_segment_downloads: Number($("#cfg-segments").value) || 4,
         verify_ssl: $("#cfg-verify-ssl").checked,
+        auto_check_updates: $("#cfg-auto-check-updates").checked,
+        auto_install_updates: $("#cfg-auto-install-updates").checked,
+        update_check_interval_minutes: Number($("#cfg-update-interval").value) || 360,
       }),
     });
     toast("Settings saved", "success");
@@ -661,22 +681,272 @@
   async function installFromLocalPath() {
     const p = $("#install-local-path").value.trim();
     if (!p) return;
-    const endpoint = p.toLowerCase().endsWith(".zip")
+    const isHttp = /^https?:\/\//i.test(p);
+    const endpoint = isHttp
+      ? "/api/addons/install-url"
+      : p.toLowerCase().endsWith(".zip")
       ? "/api/addons/install-zip"
       : "/api/addons/install-folder";
+    const body = isHttp ? { url: p } : { path: p };
+    setGlobalLoading(true, "Installing addon…");
     try {
       const data = await api(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: p }),
+        body: JSON.stringify(body),
       });
       const names = data.installed.map((i) => i.name).join(", ");
       toast(`Installed: ${names}`, "success");
       $("#install-modal").classList.add("hidden");
       $("#install-local-path").value = "";
-      await loadAddons();
+      await Promise.all([loadAddons(), loadRepositories()]);
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      setGlobalLoading(false);
+    }
+  }
+
+  // ---- Repositories & Updates ----
+  async function loadRepositories() {
+    const data = await api("/api/repos");
+    state.repositories = data.repositories || [];
+    renderRepositories();
+  }
+
+  function renderRepositories() {
+    const list = $("#repos-list");
+    list.innerHTML = "";
+    if (!state.repositories.length) {
+      list.innerHTML = `<div class="muted">No repositories configured yet. Install a repository <code>.zip</code> or add a custom <code>addons.xml</code> URL.</div>`;
+      return;
+    }
+
+    state.repositories.forEach((repo) => {
+      const row = document.createElement("div");
+      row.className = "repo-row" + (state.activeRepoId === repo.id ? " active" : "");
+      const sub = repo.addon_count
+        ? `${repo.addon_count} addon(s)`
+        : "Catalog not fetched yet";
+      const err = repo.last_error ? ` • Error: ${repo.last_error}` : "";
+
+      row.innerHTML = `
+        <div>
+          <div style="font-weight:600;">${escapeHtml(repo.name)} <span class="muted">(${escapeHtml(repo.source)})</span></div>
+          <div class="muted" style="font-size:12px;">${escapeHtml(repo.id)} • ${escapeHtml(sub)}${escapeHtml(err)}</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm btn-repo-browse">Browse</button>
+          <button class="btn btn-ghost btn-sm btn-repo-refresh">↻</button>
+          <button class="btn btn-danger btn-sm btn-repo-del">Remove</button>
+        </div>
+      `;
+
+      row.querySelector(".btn-repo-browse").addEventListener("click", () => {
+        openRepositoryCatalog(repo.id, false);
+      });
+      row.querySelector(".btn-repo-refresh").addEventListener("click", () => {
+        openRepositoryCatalog(repo.id, true);
+      });
+      row.querySelector(".btn-repo-del").addEventListener("click", async () => {
+        if (!confirm(`Remove repository "${repo.name}"?`)) return;
+        await api(`/api/repos/${encodeURIComponent(repo.id)}`, { method: "DELETE" });
+        if (state.activeRepoId === repo.id) {
+          state.activeRepoId = null;
+          $("#repo-catalog-card").classList.add("hidden");
+        }
+        toast(`Removed repository ${repo.name}`, "success");
+        await Promise.all([loadRepositories(), loadAddons()]);
+      });
+      list.appendChild(row);
+    });
+  }
+
+  async function openRepositoryCatalog(repoId, refresh = false) {
+    state.activeRepoId = repoId;
+    renderRepositories();
+    updateUrlHash("repos", { repoId });
+    setGlobalLoading(true, refresh ? "Refreshing repository catalog…" : "Loading repository catalog…");
+    try {
+      const data = await api(
+        `/api/repos/${encodeURIComponent(repoId)}/addons?refresh=${refresh ? "1" : "0"}`
+      );
+      state.activeRepoCatalog = data.addons || [];
+      const repoObj = state.repositories.find((r) => r.id === repoId);
+      $("#repo-catalog-title").textContent = `${repoObj?.name || repoId} (${state.activeRepoCatalog.length})`;
+      $("#repo-catalog-card").classList.remove("hidden");
+      renderRepoCatalog();
+      await loadRepositories();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      setGlobalLoading(false);
+    }
+  }
+
+  function renderRepoCatalog() {
+    const q = ($("#repo-catalog-search").value || "").trim().toLowerCase();
+    const list = $("#repo-catalog-list");
+    list.innerHTML = "";
+    const items = state.activeRepoCatalog.filter(
+      (a) =>
+        !q ||
+        (a.name || "").toLowerCase().includes(q) ||
+        (a.addon_id || "").toLowerCase().includes(q) ||
+        (a.summary || "").toLowerCase().includes(q)
+    );
+    if (!items.length) {
+      list.innerHTML = `<div class="empty-state"><p>No addons match your filter.</p></div>`;
+      return;
+    }
+
+    items.forEach((a) => {
+      const card = document.createElement("div");
+      card.className = "media-card";
+      const kind = a.is_video_plugin ? "Video Plugin" : a.is_repository ? "Repository" : "Module";
+      const statusTxt = a.update_available
+        ? `Update: ${a.installed_version} → ${a.version}`
+        : a.installed_version
+        ? `Installed v${a.installed_version}`
+        : `v${a.version}`;
+
+      card.innerHTML = `
+        <div class="media-thumb" style="height:110px;">
+          ${a.icon_url ? `<img src="${escapeHtml(a.icon_url)}" alt="" loading="lazy" />` : `<div class="media-placeholder">📦</div>`}
+          <span class="type-pill">${kind}</span>
+        </div>
+        <div class="media-body">
+          <div class="media-title">${escapeHtml(cleanKodiText(a.name))}</div>
+          <div class="muted" style="font-size:12px;">${escapeHtml(a.addon_id)} • ${escapeHtml(statusTxt)}</div>
+          ${a.summary ? `<div class="media-plot">${escapeHtml(cleanKodiText(a.summary))}</div>` : ""}
+          <div class="media-actions"></div>
+        </div>
+      `;
+
+      const actions = card.querySelector(".media-actions");
+      const btn = document.createElement("button");
+      if (a.update_available) {
+        btn.className = "btn btn-accent btn-sm";
+        btn.textContent = `⬆ Update to ${a.version}`;
+      } else if (a.installed_version) {
+        btn.className = "btn btn-ghost btn-sm";
+        btn.textContent = "Reinstall";
+      } else {
+        btn.className = "btn btn-primary btn-sm";
+        btn.textContent = "⬇ Install";
+      }
+      btn.addEventListener("click", () => installAddonFromRepo(a.addon_id, state.activeRepoId));
+      actions.appendChild(btn);
+      list.appendChild(card);
+    });
+  }
+
+  async function installAddonFromRepo(addonId, repoId) {
+    setGlobalLoading(true, `Installing ${addonId} & dependencies…`);
+    try {
+      const res = await api("/api/repos/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ addon_id: addonId, repo_id: repoId }),
+      });
+      const count = res.installed?.length || 1;
+      toast(`Installed ${addonId} (${count} package(s) total)`, "success");
+      if (res.skipped_dependencies?.length) {
+        toast(`Unresolved optional/external deps: ${res.skipped_dependencies.join(", ")}`, "info");
+      }
+      await Promise.all([loadAddons(), loadUpdates()]);
+      if (state.activeRepoId) {
+        await openRepositoryCatalog(state.activeRepoId, false);
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      setGlobalLoading(false);
+    }
+  }
+
+  async function loadUpdates() {
+    const data = await api("/api/updates");
+    state.updates = data;
+    const avail = data.available_updates || [];
+    const recent = data.recent_updates || [];
+
+    const badge = $("#upd-badge");
+    badge.textContent = String(avail.length);
+    badge.classList.toggle("hidden", avail.length === 0);
+    $("#btn-apply-all-updates").classList.toggle("hidden", avail.length === 0);
+
+    const lastStr = data.last_check_at
+      ? `Last checked: ${new Date(data.last_check_at * 1000).toLocaleString()}`
+      : "Not checked yet";
+    const autoStr = data.auto_check_updates
+      ? data.auto_install_updates
+        ? " • Auto-update ON"
+        : " • Auto-check ON"
+      : " • Auto-check OFF";
+    $("#updates-meta").textContent = `${lastStr}${autoStr}`;
+
+    const box = $("#updates-list");
+    box.innerHTML = "";
+    if (data.last_error) {
+      const errEl = document.createElement("div");
+      errEl.className = "muted";
+      errEl.style.color = "#fca5a5";
+      errEl.textContent = `Last error: ${data.last_error}`;
+      box.appendChild(errEl);
+    }
+
+    if (!avail.length && !recent.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "All installed addons are up to date.";
+      box.appendChild(empty);
+      return;
+    }
+
+    avail.forEach((u) => {
+      const row = document.createElement("div");
+      row.className = "repo-row";
+      row.innerHTML = `
+        <div>
+          <strong>${escapeHtml(cleanKodiText(u.name))}</strong>
+          <div class="muted" style="font-size:12px;">${escapeHtml(u.addon_id)}: ${escapeHtml(u.installed_version)} → <strong>${escapeHtml(u.available_version)}</strong> (${escapeHtml(u.repo_name)})</div>
+        </div>
+        <button class="btn btn-accent btn-sm">⬆ Update</button>
+      `;
+      row.querySelector("button").addEventListener("click", async () => {
+        setGlobalLoading(true, `Updating ${u.addon_id}…`);
+        try {
+          await api("/api/updates/apply", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ addon_id: u.addon_id }),
+          });
+          toast(`Updated ${u.name} to ${u.available_version}`, "success");
+          await Promise.all([loadAddons(), loadUpdates()]);
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          setGlobalLoading(false);
+        }
+      });
+      box.appendChild(row);
+    });
+
+    if (recent.length) {
+      const hdr = document.createElement("div");
+      hdr.className = "muted";
+      hdr.style.fontSize = "12px";
+      hdr.style.marginTop = "6px";
+      hdr.textContent = "Recent automatic / applied updates:";
+      box.appendChild(hdr);
+      recent.slice(0, 5).forEach((r) => {
+        const row = document.createElement("div");
+        row.className = "muted";
+        row.style.fontSize = "12px";
+        row.textContent = `✓ ${r.addon_id}: ${r.from_version} → ${r.to_version} (${new Date(r.updated_at * 1000).toLocaleString()})`;
+        box.appendChild(row);
+      });
     }
   }
 
@@ -913,7 +1183,102 @@
       restoreFromHash();
     });
 
-    await Promise.all([loadSystem(), loadAddons(), loadDownloads()]);
+    // Repositories & Updates events
+    $("#btn-refresh-repos").addEventListener("click", loadRepositories);
+    $("#btn-add-repo-zip").addEventListener("click", async () => {
+      const zipUrl = $("#repo-zip-url").value.trim();
+      if (!zipUrl) return;
+      setGlobalLoading(true, "Installing repository .zip…");
+      try {
+        const res = await api("/api/repos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ zip_url: zipUrl }),
+        });
+        const names = (res.installed || []).map((i) => i.name).join(", ");
+        toast(`Installed: ${names}`, "success");
+        $("#repo-zip-url").value = "";
+        await Promise.all([loadRepositories(), loadAddons()]);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        setGlobalLoading(false);
+      }
+    });
+    $("#btn-add-repo-custom").addEventListener("click", async () => {
+      const infoUrl = $("#repo-custom-info").value.trim();
+      const datadirUrl = $("#repo-custom-datadir").value.trim();
+      if (!infoUrl || !datadirUrl) {
+        toast("Both addons.xml URL and datadir URL are required", "error");
+        return;
+      }
+      setGlobalLoading(true, "Adding custom repository…");
+      try {
+        const res = await api("/api/repos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("#repo-custom-name").value.trim(),
+            info_url: infoUrl,
+            datadir_url: datadirUrl,
+            checksum_url: $("#repo-custom-checksum").value.trim(),
+          }),
+        });
+        toast(`Added repository: ${res.repository.name}`, "success");
+        $("#repo-custom-name").value = "";
+        $("#repo-custom-info").value = "";
+        $("#repo-custom-datadir").value = "";
+        $("#repo-custom-checksum").value = "";
+        await loadRepositories();
+        await openRepositoryCatalog(res.repository.id, true);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        setGlobalLoading(false);
+      }
+    });
+    $("#btn-refresh-catalog").addEventListener("click", () => {
+      if (state.activeRepoId) openRepositoryCatalog(state.activeRepoId, true);
+    });
+    $("#repo-catalog-search").addEventListener("input", renderRepoCatalog);
+    $("#btn-check-updates").addEventListener("click", async () => {
+      setGlobalLoading(true, "Checking repositories for updates…");
+      try {
+        const st = await api("/api/updates/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh: true, apply: false }),
+        });
+        const count = st.available_updates?.length || 0;
+        toast(
+          count ? `${count} update(s) available` : "All addons are up to date",
+          count ? "info" : "success"
+        );
+        await loadUpdates();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        setGlobalLoading(false);
+      }
+    });
+    $("#btn-apply-all-updates").addEventListener("click", async () => {
+      setGlobalLoading(true, "Installing all addon updates…");
+      try {
+        await api("/api/updates/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        toast("Updates applied", "success");
+        await Promise.all([loadAddons(), loadUpdates()]);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        setGlobalLoading(false);
+      }
+    });
+
+    await Promise.all([loadSystem(), loadAddons(), loadDownloads(), loadRepositories(), loadUpdates()]);
     await restoreFromHash();
   });
 })();

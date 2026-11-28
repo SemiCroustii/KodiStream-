@@ -24,6 +24,9 @@
 
       <nav class="nav-tabs">
         <button class="nav-btn active" data-view="browse">Browse Plugins</button>
+        <button class="nav-btn" data-view="repos">
+          Repos &amp; Updates <span id="upd-badge" class="badge hidden">0</span>
+        </button>
         <button class="nav-btn" data-view="direct">Direct URL</button>
         <button class="nav-btn" data-view="downloads">
           Downloads <span id="dl-badge" class="badge hidden">0</span>
@@ -77,6 +80,79 @@
             <h2>Welcome to KodiStream</h2>
             <p>Install a Kodi video plugin (<code>.zip</code> or local folder) from the sidebar, or open an existing plugin to browse, stream directly, or download videos.</p>
           </div>
+        </div>
+      </section>
+
+      <!-- Repositories & Updates View -->
+      <section id="view-repos" class="view">
+        <header class="topbar">
+          <h2>Repositories &amp; Automatic Updates</h2>
+          <div class="btn-row">
+            <button id="btn-check-updates" class="btn btn-secondary">↻ Check Updates</button>
+            <button id="btn-apply-all-updates" class="btn btn-accent hidden">⬆ Update All</button>
+          </div>
+        </header>
+
+        <div class="card">
+          <div class="dl-top">
+            <h3 style="margin:0;">Addon Updates</h3>
+            <span id="updates-meta" class="muted">Not checked yet</span>
+          </div>
+          <div id="updates-list" class="repo-list" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="repo-split">
+          <div class="card form-card">
+            <h3 style="margin:0;">Add Kodi Repository</h3>
+            <div class="field">
+              <label for="repo-zip-url">Repository or Addon .zip URL</label>
+              <div class="inline-group">
+                <input id="repo-zip-url" type="text" placeholder="https://example.com/repository.example-1.0.0.zip" />
+                <button id="btn-add-repo-zip" class="btn btn-primary">Install .zip</button>
+              </div>
+            </div>
+            <details>
+              <summary class="muted" style="cursor:pointer;">Or add custom repository (addons.xml + datadir)</summary>
+              <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+                <div class="field">
+                  <label for="repo-custom-name">Name (optional)</label>
+                  <input id="repo-custom-name" type="text" placeholder="My Kodi Repo" />
+                </div>
+                <div class="field">
+                  <label for="repo-custom-info">addons.xml URL</label>
+                  <input id="repo-custom-info" type="text" placeholder="https://example.com/addons.xml" />
+                </div>
+                <div class="field">
+                  <label for="repo-custom-datadir">datadir URL (base folder for zips)</label>
+                  <input id="repo-custom-datadir" type="text" placeholder="https://example.com/zips/" />
+                </div>
+                <div class="field">
+                  <label for="repo-custom-checksum">MD5 checksum URL (optional)</label>
+                  <input id="repo-custom-checksum" type="text" placeholder="https://example.com/addons.xml.md5" />
+                </div>
+                <button id="btn-add-repo-custom" class="btn btn-secondary">Add Custom Repo</button>
+              </div>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="dl-top" style="margin-bottom:10px;">
+              <h3 style="margin:0;">Configured Repositories</h3>
+              <button id="btn-refresh-repos" class="btn btn-ghost btn-sm">↻</button>
+            </div>
+            <div id="repos-list" class="repo-list"></div>
+          </div>
+        </div>
+
+        <div id="repo-catalog-card" class="card hidden">
+          <div class="topbar" style="margin-bottom:12px;">
+            <h3 id="repo-catalog-title" style="margin:0;">Repository Catalog</h3>
+            <div class="inline-group">
+              <input id="repo-catalog-search" type="text" placeholder="Filter addons…" style="width:220px;" />
+              <button id="btn-refresh-catalog" class="btn btn-ghost btn-sm">↻ Refresh Catalog</button>
+            </div>
+          </div>
+          <div id="repo-catalog-list" class="browse-grid"></div>
         </div>
       </section>
 
@@ -147,6 +223,22 @@
               Verify SSL certificates for upstream streams
             </label>
           </div>
+          <div class="field checkbox-field">
+            <label>
+              <input id="cfg-auto-check-updates" type="checkbox" />
+              Automatically check repositories for addon updates
+            </label>
+          </div>
+          <div class="field checkbox-field">
+            <label>
+              <input id="cfg-auto-install-updates" type="checkbox" />
+              Automatically install available addon updates in background
+            </label>
+          </div>
+          <div class="field">
+            <label for="cfg-update-interval">Update Check Interval (minutes)</label>
+            <input id="cfg-update-interval" type="number" min="5" max="10080" />
+          </div>
           <div class="btn-row">
             <button id="btn-save-config" class="btn btn-primary">Save Settings</button>
           </div>
@@ -198,11 +290,11 @@
           <input id="zip-file-input" type="file" accept=".zip" hidden />
         </label>
       </div>
-      <div class="divider">OR install from local path</div>
+      <div class="divider">OR install from local path / URL</div>
       <div class="field">
-        <label for="install-local-path">Local .zip or Addon Folder Path</label>
+        <label for="install-local-path">Local .zip, Folder Path, or http(s) .zip URL</label>
         <div class="inline-group">
-          <input id="install-local-path" type="text" placeholder="C:\path\to\plugin.video.example" />
+          <input id="install-local-path" type="text" placeholder="C:\path\to\addon.zip or https://.../plugin.zip" />
           <button id="btn-install-path" class="btn btn-secondary">Install</button>
         </div>
       </div>

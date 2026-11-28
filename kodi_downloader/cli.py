@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .downloader import DownloadManager
 from .plugins import PluginManager
+from .repositories import RepositoryManager
 from .runner import PluginRunner
 from .server import create_server
 
@@ -33,8 +34,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
+    src = args.source
+    if src.startswith(("http://", "https://")):
+        rm = RepositoryManager()
+        installed = rm.install_from_zip_url(src)
+        for m in installed:
+            print(f"Installed {m['addon_id']} ({m['name']} v{m['version']})")
+        return 0
     pm = PluginManager()
-    target = Path(args.source).expanduser().resolve()
+    target = Path(src).expanduser().resolve()
     if target.is_dir():
         installed = pm.install_folder(target)
     else:
@@ -54,7 +62,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print("No Kodi addons installed.")
         return 0
     for a in addons:
-        kind = "video" if a["is_video_plugin"] else "module"
+        kind = "video" if a["is_video_plugin"] else ("repo" if a.get("is_repository") else "module")
         print(f"- {a['addon_id']} [{kind}] v{a['version']} — {a['name']}")
         if a["missing_dependencies"]:
             print(f"    missing deps: {', '.join(a['missing_dependencies'])}")
@@ -118,6 +126,73 @@ def _cmd_download(args: argparse.Namespace) -> int:
         time.sleep(0.4)
 
 
+def _cmd_repo(args: argparse.Namespace) -> int:
+    rm = RepositoryManager()
+    action = args.repo_action
+    if action == "list":
+        repos = rm.list_repositories()
+        if not repos:
+            print("No repositories configured.")
+            return 0
+        for r in repos:
+            print(f"- {r['id']} ({r['name']}) [{r['source']}] addons={r['addon_count']}")
+        return 0
+    if action == "add":
+        if args.datadir_url:
+            repo = rm.add_custom_repository(
+                info_url=args.target,
+                datadir_url=args.datadir_url,
+                name=args.name or "",
+                checksum_url=args.checksum_url or "",
+            )
+            print(f"Added repository: {repo['id']} ({repo['name']})")
+        else:
+            installed = rm.install_from_zip_url(args.target)
+            for m in installed:
+                print(f"Installed {m['addon_id']} ({m['name']} v{m['version']})")
+        return 0
+    if action == "browse":
+        cat = rm.get_catalog(args.repo_id, refresh=args.refresh, query=args.query or "")
+        for a in cat["addons"]:
+            inst = f" [installed {a['installed_version']}]" if a.get("installed_version") else ""
+            upd = " (UPDATE AVAILABLE)" if a.get("update_available") else ""
+            print(f"- {a['addon_id']} v{a['version']} — {a['name']}{inst}{upd}")
+        return 0
+    if action == "install":
+        res = rm.install_from_repository(args.addon_id, repo_id=args.repo)
+        for m in res["installed"]:
+            print(f"Installed {m['addon_id']} ({m['name']} v{m['version']})")
+        if res["skipped_dependencies"]:
+            print(f"Missing dependencies not found in repos: {', '.join(res['skipped_dependencies'])}")
+        return 0
+    if action == "remove":
+        rm.remove_repository(args.repo_id)
+        print(f"Removed repository {args.repo_id}")
+        return 0
+    return 1
+
+
+def _cmd_updates(args: argparse.Namespace) -> int:
+    rm = RepositoryManager()
+    if args.updates_action == "check":
+        status = rm.check_updates(refresh=True, apply_auto=args.apply)
+        avail = status.get("available_updates", [])
+        if not avail:
+            print("All installed addons are up to date.")
+        else:
+            for u in avail:
+                print(
+                    f"- {u['addon_id']}: {u['installed_version']} -> {u['available_version']} (from {u['repo_name']})"
+                )
+        return 0
+    if args.updates_action == "apply":
+        status = rm.apply_updates(addon_id=args.addon_id)
+        for r in status.get("recent_updates", [])[:10]:
+            print(f"Updated {r['addon_id']}: {r['from_version']} -> {r['to_version']}")
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kodi-downloader",
@@ -131,11 +206,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     p_serve.set_defaults(func=_cmd_serve)
 
-    p_install = sub.add_parser("install", help="Install a Kodi plugin from .zip or folder")
-    p_install.add_argument("source", help="Path to .zip file or addon directory")
+    p_install = sub.add_parser("install", help="Install a Kodi plugin from .zip, folder, or .zip URL")
+    p_install.add_argument("source", help="Path to .zip file, addon directory, or http(s) .zip URL")
     p_install.set_defaults(func=_cmd_install)
 
-    p_list = sub.add_parser("list", help="List installed Kodi plugins and modules")
+    p_list = sub.add_parser("list", help="List installed Kodi plugins, modules, and repositories")
     p_list.add_argument("--plugins-only", action="store_true")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=_cmd_list)
@@ -161,6 +236,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("-t", "--title", help="Custom file title")
     p_dl.add_argument("--input", action="append", help="Pre-supply input for prompts")
     p_dl.set_defaults(func=_cmd_download)
+
+    p_repo = sub.add_parser("repo", help="Manage Kodi addon repositories")
+    repo_sub = p_repo.add_subparsers(dest="repo_action", required=True)
+    repo_sub.add_parser("list", help="List configured repositories")
+
+    p_radd = repo_sub.add_parser("add", help="Add a repository from .zip URL or addons.xml + datadir")
+    p_radd.add_argument("target", help=".zip URL or addons.xml URL")
+    p_radd.add_argument("--datadir", dest="datadir_url", help="Datadir URL when adding addons.xml directly")
+    p_radd.add_argument("--checksum", dest="checksum_url", help="Optional MD5 checksum URL")
+    p_radd.add_argument("--name", help="Display name")
+
+    p_rbrowse = repo_sub.add_parser("browse", help="Browse addons in a repository")
+    p_rbrowse.add_argument("repo_id", help="Repository ID")
+    p_rbrowse.add_argument("--refresh", action="store_true")
+    p_rbrowse.add_argument("--query", "-q", help="Filter addons")
+
+    p_rinst = repo_sub.add_parser("install", help="Install an addon (and its deps) from repositories")
+    p_rinst.add_argument("addon_id", help="Addon ID to install")
+    p_rinst.add_argument("--repo", help="Optional specific repository ID")
+
+    p_rrem = repo_sub.add_parser("remove", help="Remove a repository")
+    p_rrem.add_argument("repo_id", help="Repository ID")
+    p_repo.set_defaults(func=_cmd_repo)
+
+    p_upd = sub.add_parser("updates", help="Check and apply automatic addon updates")
+    upd_sub = p_upd.add_subparsers(dest="updates_action", required=True)
+    p_uchk = upd_sub.add_parser("check", help="Check repositories for addon updates")
+    p_uchk.add_argument("--apply", action="store_true", help="Apply updates immediately")
+    p_uapp = upd_sub.add_parser("apply", help="Apply available addon updates")
+    p_uapp.add_argument("addon_id", nargs="?", help="Optional specific addon ID")
+    p_upd.set_defaults(func=_cmd_updates)
 
     return parser
 

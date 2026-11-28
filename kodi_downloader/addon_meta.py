@@ -19,6 +19,16 @@ class AddonDependency:
 
 
 @dataclass
+class RepoDirInfo:
+    info_url: str
+    datadir_url: str
+    checksum_url: str = ""
+    compressed: bool = False
+    zip_format: bool = True
+    min_version: str = ""
+
+
+@dataclass
 class AddonMetadata:
     addon_id: str
     name: str
@@ -35,6 +45,7 @@ class AddonMetadata:
     entry_point: str = ""
     library_paths: list[str] = field(default_factory=list)
     dependencies: list[AddonDependency] = field(default_factory=list)
+    repo_dirs: list[RepoDirInfo] = field(default_factory=list)
 
     @property
     def is_video_plugin(self) -> bool:
@@ -45,6 +56,53 @@ class AddonMetadata:
     @property
     def is_script_module(self) -> bool:
         return "xbmc.python.module" in self.addon_types
+
+    @property
+    def is_repository(self) -> bool:
+        return "xbmc.addon.repository" in self.addon_types
+
+
+def _tokenize_version(ver: str) -> list[tuple[int, object]]:
+    """Split a Kodi version string into comparable tokens (handling ~ pre-release)."""
+    clean = (ver or "0").strip()
+    tokens: list[tuple[int, object]] = []
+    for part in re.findall(r"~|[0-9]+|[a-zA-Z]+", clean):
+        if part == "~":
+            tokens.append((-1, ""))
+        elif part.isdigit():
+            tokens.append((1, int(part)))
+        else:
+            tokens.append((0, part.lower()))
+    return tokens or [(1, 0)]
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare two Kodi version strings; return 1 if a > b, -1 if a < b, 0 if equal."""
+    ta = _tokenize_version(a)
+    tb = _tokenize_version(b)
+    common = min(len(ta), len(tb))
+    for i in range(common):
+        va, vb = ta[i], tb[i]
+        if va == vb:
+            continue
+        if va[0] != vb[0]:
+            return 1 if va[0] > vb[0] else -1
+        return 1 if va[1] > vb[1] else -1  # type: ignore[operator]
+
+    if len(ta) == len(tb):
+        return 0
+
+    rem = ta[common:] if len(ta) > len(tb) else tb[common:]
+    sign = 1 if len(ta) > len(tb) else -1
+    if rem[0][0] == -1:  # '~' pre-release suffix is lower than release
+        return -sign
+    if all(t == (1, 0) for t in rem):
+        return 0
+    return sign
+
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    return compare_versions(candidate, current) > 0
 
 
 def _pick_lang_text(elements: list[ET.Element]) -> str:
@@ -61,20 +119,41 @@ def _pick_lang_text(elements: list[ET.Element]) -> str:
     return ""
 
 
-def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
-    """Parse an addon's addon.xml into AddonMetadata."""
-    xml_path = addon_dir / "addon.xml"
-    if not xml_path.exists():
-        raise FileNotFoundError(f"Missing addon.xml in {addon_dir}")
+def _parse_repo_dir_element(el: ET.Element) -> RepoDirInfo | None:
+    info_el = el.find("info")
+    datadir_el = el.find("datadir")
+    checksum_el = el.find("checksum")
+    if info_el is None or not (info_el.text and info_el.text.strip()):
+        return None
+    if datadir_el is None or not (datadir_el.text and datadir_el.text.strip()):
+        return None
+    info_url = info_el.text.strip()
+    compressed_attr = (info_el.attrib.get("compressed") or "").lower() == "true"
+    compressed = compressed_attr or info_url.lower().endswith(".gz")
+    return RepoDirInfo(
+        info_url=info_url,
+        datadir_url=datadir_el.text.strip(),
+        checksum_url=checksum_el.text.strip()
+        if checksum_el is not None and checksum_el.text
+        else "",
+        compressed=compressed,
+        zip_format=(datadir_el.attrib.get("zip", "true").lower() != "false"),
+        min_version=(el.attrib.get("minversion") or "").strip(),
+    )
 
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
+
+def parse_addon_element(
+    root: ET.Element,
+    addon_dir: Path | None = None,
+    source_label: str = "addon.xml",
+) -> AddonMetadata:
+    """Parse an `<addon>` XML element from a local addon.xml or remote addons.xml."""
     if root.tag != "addon":
-        raise ValueError(f"Invalid addon.xml root tag '{root.tag}' in {xml_path}")
+        raise ValueError(f"Invalid addon XML root tag '{root.tag}' in {source_label}")
 
     addon_id = (root.attrib.get("id") or "").strip()
     if not addon_id:
-        raise ValueError(f"Missing addon id in {xml_path}")
+        raise ValueError(f"Missing addon id in {source_label}")
 
     name = (root.attrib.get("name") or addon_id).strip()
     version = (root.attrib.get("version") or "0.0.0").strip()
@@ -98,6 +177,7 @@ def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
     provides: list[str] = []
     entry_point = ""
     library_paths: list[str] = []
+    repo_dirs: list[RepoDirInfo] = []
     summary = ""
     description = ""
     disclaimer = ""
@@ -111,18 +191,30 @@ def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
 
         if point == "xbmc.python.pluginsource":
             lib = (ext.attrib.get("library") or "default.py").strip()
-            entry_point = str((addon_dir / lib).resolve())
+            entry_point = str((addon_dir / lib).resolve()) if addon_dir else lib
             prov_el = ext.find("provides")
             if prov_el is not None and prov_el.text:
                 provides.extend(prov_el.text.strip().split())
         elif point == "xbmc.python.script" and not entry_point:
             lib = (ext.attrib.get("library") or "default.py").strip()
-            entry_point = str((addon_dir / lib).resolve())
+            entry_point = str((addon_dir / lib).resolve()) if addon_dir else lib
         elif point == "xbmc.python.module":
             lib = (ext.attrib.get("library") or "lib").strip()
-            lib_dir = (addon_dir / lib).resolve()
-            if lib_dir.exists():
-                library_paths.append(str(lib_dir))
+            if addon_dir:
+                lib_dir = (addon_dir / lib).resolve()
+                if lib_dir.exists():
+                    library_paths.append(str(lib_dir))
+        elif point == "xbmc.addon.repository":
+            dir_els = ext.findall("dir")
+            if dir_els:
+                for d_el in dir_els:
+                    parsed_dir = _parse_repo_dir_element(d_el)
+                    if parsed_dir:
+                        repo_dirs.append(parsed_dir)
+            else:
+                parsed_dir = _parse_repo_dir_element(ext)
+                if parsed_dir:
+                    repo_dirs.append(parsed_dir)
         elif point == "xbmc.addon.metadata":
             summary = _pick_lang_text(ext.findall("summary"))
             description = _pick_lang_text(ext.findall("description"))
@@ -136,23 +228,24 @@ def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
                 if fanart_el is not None and fanart_el.text:
                     fanart = fanart_el.text.strip()
 
-    if not icon:
-        for candidate in ("icon.png", "resources/icon.png"):
-            if (addon_dir / candidate).exists():
-                icon = candidate
-                break
-    if not fanart:
-        for candidate in ("fanart.jpg", "fanart.png", "resources/fanart.jpg"):
-            if (addon_dir / candidate).exists():
-                fanart = candidate
-                break
+    if addon_dir:
+        if not icon:
+            for candidate in ("icon.png", "resources/icon.png"):
+                if (addon_dir / candidate).exists():
+                    icon = candidate
+                    break
+        if not fanart:
+            for candidate in ("fanart.jpg", "fanart.png", "resources/fanart.jpg"):
+                if (addon_dir / candidate).exists():
+                    fanart = candidate
+                    break
 
     return AddonMetadata(
         addon_id=addon_id,
         name=name,
         version=version,
         provider_name=provider_name,
-        path=str(addon_dir.resolve()),
+        path=str(addon_dir.resolve()) if addon_dir else "",
         summary=summary,
         description=description,
         disclaimer=disclaimer,
@@ -163,7 +256,18 @@ def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
         entry_point=entry_point,
         library_paths=library_paths,
         dependencies=deps,
+        repo_dirs=repo_dirs,
     )
+
+
+def parse_addon_xml(addon_dir: Path) -> AddonMetadata:
+    """Parse an addon's addon.xml into AddonMetadata."""
+    xml_path = addon_dir / "addon.xml"
+    if not xml_path.exists():
+        raise FileNotFoundError(f"Missing addon.xml in {addon_dir}")
+
+    tree = ET.parse(xml_path)
+    return parse_addon_element(tree.getroot(), addon_dir=addon_dir, source_label=str(xml_path))
 
 
 def parse_settings_schema(addon_dir: Path) -> list[dict]:

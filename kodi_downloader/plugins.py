@@ -56,6 +56,7 @@ class PluginManager:
             data = asdict(meta)
             data["is_video_plugin"] = meta.is_video_plugin
             data["is_script_module"] = meta.is_script_module
+            data["is_repository"] = meta.is_repository
             data["missing_dependencies"] = missing_deps
             data["has_settings"] = (Path(meta.path) / "resources" / "settings.xml").exists()
             results.append(data)

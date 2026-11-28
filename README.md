@@ -70,6 +70,12 @@ python -m kodi_downloader resolve "plugin://plugin.video.sample/?action=play&id=
 
 # Download a video directly from a plugin:// or media URL
 python -m kodi_downloader download "plugin://plugin.video.sample/?action=play&id=bbb" -t "Big Buck Bunny"
+
+# Add a Kodi repository (.zip URL or custom addons.xml + datadir), browse, install with deps, and update
+python -m kodi_downloader repo add https://example.com/repository.example-1.0.0.zip
+python -m kodi_downloader repo browse repository.example --refresh
+python -m kodi_downloader repo install plugin.video.example
+python -m kodi_downloader updates check --apply
 ```
 
 ## Running Tests

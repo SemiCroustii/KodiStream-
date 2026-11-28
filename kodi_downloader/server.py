@@ -18,6 +18,7 @@ from .config import ConfigStore
 from .downloader import DownloadManager
 from .paths import get_data_dir
 from .plugins import AddonInstallError, PluginManager
+from .repositories import RepositoryError, RepositoryManager
 from .runner import PluginExecutionError, PluginRunner
 from .streaming import (
     StreamRegistry,
@@ -51,6 +52,11 @@ class KodiAppContext:
             data_dir=self.data_dir,
             config_store=self.config,
             runner=self.runner,
+        )
+        self.repos = RepositoryManager(
+            data_dir=self.data_dir,
+            plugin_manager=self.plugins,
+            config_store=self.config,
         )
         self.streams = StreamRegistry()
 
@@ -196,6 +202,9 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                         "plugin_timeout_seconds": cfg.plugin_timeout_seconds,
                         "max_concurrent_segment_downloads": cfg.max_concurrent_segment_downloads,
                         "verify_ssl": cfg.verify_ssl,
+                        "auto_check_updates": cfg.auto_check_updates,
+                        "auto_install_updates": cfg.auto_install_updates,
+                        "update_check_interval_minutes": cfg.update_check_interval_minutes,
                     },
                 }
             )
@@ -240,6 +249,32 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/downloads":
             self._send_json({"downloads": self.ctx.downloads.list_tasks()})
+            return
+
+        if path == "/api/repos":
+            self._send_json({"repositories": self.ctx.repos.list_repositories()})
+            return
+
+        if path.startswith("/api/repos/") and path.endswith("/addons"):
+            parts = path.split("/")
+            if len(parts) == 5:
+                repo_id = unquote(parts[3])
+                refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                query = qs.get("q", [""])[0]
+                try:
+                    cat = self.ctx.repos.get_catalog(repo_id, refresh=refresh, query=query)
+                    for item in cat.get("addons", []):
+                        if item.get("icon_url") and item["icon_url"].startswith(("http://", "https://")):
+                            item["icon_url"] = (
+                                f"/api/image-proxy?u={quote(encode_target_url(item['icon_url']), safe='')}"
+                            )
+                    self._send_json(cat)
+                except RepositoryError as exc:
+                    self._send_error_json(str(exc), 400)
+                return
+
+        if path == "/api/updates":
+            self._send_json(self.ctx.repos.get_update_status())
             return
 
         if path == "/api/image-proxy":
@@ -297,8 +332,73 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     plugin_timeout_seconds=body.get("plugin_timeout_seconds"),
                     max_concurrent_segment_downloads=body.get("max_concurrent_segment_downloads"),
                     verify_ssl=body.get("verify_ssl"),
+                    auto_check_updates=body.get("auto_check_updates"),
+                    auto_install_updates=body.get("auto_install_updates"),
+                    update_check_interval_minutes=body.get("update_check_interval_minutes"),
                 )
                 self._send_json({"config": updated.__dict__})
+                return
+
+            if path == "/api/addons/install-url":
+                body = self._read_json_body()
+                zip_url = (body.get("url") or "").strip()
+                if not zip_url:
+                    self._send_error_json("Missing 'url' in request body.")
+                    return
+                installed = self.ctx.repos.install_from_zip_url(zip_url)
+                self._send_json({"installed": installed})
+                return
+
+            if path == "/api/repos":
+                body = self._read_json_body()
+                zip_url = (body.get("zip_url") or "").strip()
+                if zip_url:
+                    installed = self.ctx.repos.install_from_zip_url(zip_url)
+                    self._send_json({"installed": installed, "repositories": self.ctx.repos.list_repositories()})
+                    return
+                repo = self.ctx.repos.add_custom_repository(
+                    info_url=body.get("info_url") or "",
+                    datadir_url=body.get("datadir_url") or "",
+                    name=body.get("name") or "",
+                    checksum_url=body.get("checksum_url") or "",
+                    compressed=body.get("compressed"),
+                )
+                self._send_json({"repository": repo, "repositories": self.ctx.repos.list_repositories()}, status=201)
+                return
+
+            if path == "/api/repos/install":
+                body = self._read_json_body()
+                addon_id = (body.get("addon_id") or "").strip()
+                if not addon_id:
+                    self._send_error_json("Missing 'addon_id'")
+                    return
+                result = self.ctx.repos.install_from_repository(
+                    addon_id, repo_id=body.get("repo_id") or None
+                )
+                self._send_json(result)
+                return
+
+            if path.startswith("/api/repos/") and path.endswith("/refresh"):
+                parts = path.split("/")
+                if len(parts) == 5:
+                    repo_id = unquote(parts[3])
+                    cat = self.ctx.repos.get_catalog(repo_id, refresh=True)
+                    self._send_json(cat)
+                    return
+
+            if path == "/api/updates/check":
+                body = self._read_json_body()
+                status = self.ctx.repos.check_updates(
+                    refresh=bool(body.get("refresh", True)),
+                    apply_auto=bool(body.get("apply", False)),
+                )
+                self._send_json(status)
+                return
+
+            if path == "/api/updates/apply":
+                body = self._read_json_body()
+                status = self.ctx.repos.apply_updates(addon_id=body.get("addon_id") or None)
+                self._send_json(status)
                 return
 
             if path == "/api/addons/install-zip":
@@ -513,7 +613,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
 
             self.send_error(HTTPStatus.NOT_FOUND, "Endpoint not found")
 
-        except (AddonInstallError, PluginExecutionError, ValueError, FileNotFoundError) as exc:
+        except (AddonInstallError, PluginExecutionError, RepositoryError, ValueError, FileNotFoundError) as exc:
             self._send_error_json(str(exc), 400)
         except Exception as exc:
             self._send_error_json(f"Server error: {exc}", 500)
@@ -526,6 +626,15 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             try:
                 self.ctx.plugins.remove_addon(addon_id)
                 self._send_json({"removed": addon_id})
+            except FileNotFoundError as exc:
+                self._send_error_json(str(exc), 404)
+            return
+
+        if path.startswith("/api/repos/"):
+            repo_id = unquote(path[len("/api/repos/") :])
+            try:
+                self.ctx.repos.remove_repository(repo_id)
+                self._send_json({"removed": repo_id})
             except FileNotFoundError as exc:
                 self._send_error_json(str(exc), 404)
             return
@@ -713,6 +822,11 @@ class KodiHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.app_ctx = app_ctx or KodiAppContext()
         super().__init__(server_address, KodiRequestHandler)
+        self.app_ctx.repos.start_scheduler()
+
+    def server_close(self) -> None:
+        self.app_ctx.repos.stop_scheduler()
+        super().server_close()
 
 
 def create_server(
