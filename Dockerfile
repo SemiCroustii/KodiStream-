@@ -2,8 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    KODI_DOWNLOADER_HOME=/data \
-    KODI_DOWNLOADER_DOWNLOAD_DIR=/downloads
+    KODISTREAM_HOME=/data \
+    KODISTREAM_DOWNLOAD_DIR=/downloads
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt pyproject.toml README.md ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY kodi_downloader ./kodi_downloader
+COPY kodistream ./kodistream
 COPY examples ./examples
 RUN pip install --no-cache-dir --no-deps .
 
@@ -24,4 +24,4 @@ EXPOSE 8765
 
 VOLUME ["/data", "/downloads"]
 
-CMD ["kodi-downloader", "serve", "--host", "0.0.0.0", "--port", "8765", "--no-browser"]
+CMD ["kodistream", "serve", "--host", "0.0.0.0", "--port", "8765", "--no-browser"]

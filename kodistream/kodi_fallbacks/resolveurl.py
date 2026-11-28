@@ -81,7 +81,7 @@ class HostedMediaFile:
 
         # Attempt lightweight direct HTML5 <video>/<source> extraction
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KodiDownloader/0.1",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KodiStream/0.1",
             "Referer": base_url,
         }
         try:

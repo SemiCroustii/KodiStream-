@@ -1,4 +1,4 @@
-"""Automated test suite for kodi_downloader."""
+"""Automated test suite for kodistream."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from kodi_downloader.addon_meta import compare_versions, is_newer_version, parse_addon_xml
-from kodi_downloader.downloader import DownloadManager
-from kodi_downloader.paths import sanitize_filename, translate_special_path
-from kodi_downloader.plugins import AddonInstallError, PluginManager
-from kodi_downloader.repositories import RepositoryError, RepositoryManager
-from kodi_downloader.runner import PluginRunner
-from kodi_downloader.server import create_server
+from kodistream.addon_meta import compare_versions, is_newer_version, parse_addon_xml
+from kodistream.downloader import DownloadManager
+from kodistream.paths import sanitize_filename, translate_special_path
+from kodistream.plugins import AddonInstallError, PluginManager
+from kodistream.repositories import RepositoryError, RepositoryManager
+from kodistream.runner import PluginRunner
+from kodistream.server import create_server
 
 
 class _MockMediaHandler(BaseHTTPRequestHandler):
@@ -144,7 +144,7 @@ class _MockMediaHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-class KodiDownloaderTests(unittest.TestCase):
+class KodiStreamTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name) / "appdata"

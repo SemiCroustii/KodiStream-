@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kodi-downloader"
+name = "kodistream"
 version = "0.1.0"
 description = "Multiplatform Kodi plugin runner, video streamer, and downloader with a local Web UI and CLI."
 readme = "README.md"
@@ -22,10 +22,10 @@ plugins = [
 ]
 
 [project.scripts]
-kodi-downloader = "kodi_downloader.cli:main"
+kodistream = "kodistream.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["kodi_downloader*"]
+include = ["kodistream*"]
 
 [tool.setuptools.package-data]
-kodi_downloader = ["web/*"]
+kodistream = ["web/*"]

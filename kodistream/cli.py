@@ -1,4 +1,4 @@
-"""Cross-platform CLI for Kodi Downloader."""
+"""Cross-platform CLI for KodiStream."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     server = create_server(host=args.host, port=args.port)
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
-    print(f"Kodi Downloader Web UI running at {url}")
+    print(f"KodiStream Web UI running at {url}")
     print(f"Data directory: {server.app_ctx.data_dir}")
     print("Press Ctrl+C to stop.")
     if not args.no_browser:
@@ -195,7 +195,7 @@ def _cmd_updates(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kodi-downloader",
+        prog="kodistream",
         description="Multiplatform Kodi plugin runner, direct video streamer, and downloader.",
     )
     sub = parser.add_subparsers(dest="command")

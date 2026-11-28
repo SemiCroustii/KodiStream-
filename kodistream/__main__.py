@@ -1,4 +1,4 @@
-"""Module entry point for `python -m kodi_downloader`."""
+"""Module entry point for `python -m kodistream`."""
 
 from .cli import main
 

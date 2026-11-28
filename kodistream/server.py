@@ -106,7 +106,7 @@ def _open_path_in_os_explorer(target_path: Path) -> None:
 class KodiRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler for Web UI static files, REST API, and video stream proxy."""
 
-    server_version = "KodiDownloader/0.1"
+    server_version = "KodiStream/0.1"
 
     @property
     def ctx(self) -> KodiAppContext:
@@ -114,7 +114,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         # Keep console output clean unless debugging
-        if os.environ.get("KODI_DOWNLOADER_DEBUG"):
+        if os.environ.get("KODISTREAM_DEBUG") or os.environ.get("KODI_DOWNLOADER_DEBUG"):
             super().log_message(format, *args)
 
     def _send_json(self, payload: object, status: int = 200) -> None:

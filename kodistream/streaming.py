@@ -137,7 +137,7 @@ def open_upstream_stream(
 ):
     """Open an upstream HTTP/HTTPS media or manifest URL with Kodi headers."""
     req_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KodiDownloader/0.1",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KodiStream/0.1",
         "Accept": "*/*",
     }
     if headers:

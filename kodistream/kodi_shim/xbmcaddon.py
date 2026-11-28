@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from kodi_downloader.addon_meta import (
+from kodistream.addon_meta import (
     AddonMetadata,
     load_addon_settings,
     load_localized_strings,
     parse_addon_xml,
     save_addon_settings,
 )
-from kodi_downloader.paths import get_addon_data_dir, get_addons_dir
+from kodistream.paths import get_addon_data_dir, get_addons_dir
 from _bridge import STATE
 
 

@@ -1,14 +1,14 @@
 services:
-  kodi-downloader:
+  kodistream:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kodi-downloader
+    container_name: kodistream
     ports:
-      - "${KODI_PORT:-8765}:8765"
+      - "${KODISTREAM_PORT:-8765}:8765"
     environment:
-      KODI_DOWNLOADER_HOME: /data
-      KODI_DOWNLOADER_DOWNLOAD_DIR: /downloads
+      KODISTREAM_HOME: /data
+      KODISTREAM_DOWNLOAD_DIR: /downloads
     volumes:
       - ./docker-data:/data
       - ./downloads:/downloads

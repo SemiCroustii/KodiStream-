@@ -7,12 +7,12 @@ import platform
 import re
 from pathlib import Path
 
-APP_NAME = "KodiDownloader"
+APP_NAME = "KodiStream"
 
 
 def get_data_dir() -> Path:
     """Return the cross-platform application data directory."""
-    override = os.environ.get("KODI_DOWNLOADER_HOME")
+    override = os.environ.get("KODISTREAM_HOME") or os.environ.get("KODI_DOWNLOADER_HOME")
     if override:
         path = Path(override).expanduser().resolve()
     else:
@@ -24,7 +24,7 @@ def get_data_dir() -> Path:
             path = Path.home() / "Library" / "Application Support" / APP_NAME
         else:
             base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-            path = base / "kodi-downloader"
+            path = base / "kodistream"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -56,7 +56,7 @@ def get_temp_dir(data_dir: Path | None = None) -> Path:
 
 def get_default_downloads_dir(data_dir: Path | None = None) -> Path:
     """Return the default downloads directory, falling back inside data_dir if ~/Downloads is inaccessible."""
-    env_dir = os.environ.get("KODI_DOWNLOADER_DOWNLOAD_DIR")
+    env_dir = os.environ.get("KODISTREAM_DOWNLOAD_DIR") or os.environ.get("KODI_DOWNLOADER_DOWNLOAD_DIR")
     if env_dir:
         custom = Path(env_dir).expanduser().resolve()
         custom.mkdir(parents=True, exist_ok=True)

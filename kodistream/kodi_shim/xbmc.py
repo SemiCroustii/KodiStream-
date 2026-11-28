@@ -8,7 +8,7 @@ import platform
 import time
 from pathlib import Path
 
-from kodi_downloader.paths import translate_special_path as _translate_special_path
+from kodistream.paths import translate_special_path as _translate_special_path
 from _bridge import STATE
 
 LOGDEBUG = 0
@@ -79,7 +79,7 @@ def getCondVisibility(condition: str) -> bool:
 def getInfoLabel(infotag: str) -> str:
     tag = (infotag or "").strip()
     if tag == "System.BuildVersion":
-        return "21.0 (21.0.0) Git:kodi-downloader"
+        return "21.0 (21.0.0) Git:kodistream"
     if tag == "System.BuildVersionShort":
         return "21.0"
     if tag == "System.OSVersionInfo":
@@ -177,7 +177,7 @@ def executeJSONRPC(jsonrpccommand: str) -> str:
 
 
 def getUserAgent() -> str:
-    return "Kodi/21.0 (X11; Linux x86_64) KodiDownloader/0.1"
+    return "Kodi/21.0 (X11; Linux x86_64) KodiStream/0.1"
 
 
 class Keyboard:

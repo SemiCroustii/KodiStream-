@@ -6,7 +6,7 @@ import os
 import shutil
 from pathlib import Path
 
-from kodi_downloader.paths import translate_special_path as _translate_special_path
+from kodistream.paths import translate_special_path as _translate_special_path
 from _bridge import STATE
 
 
