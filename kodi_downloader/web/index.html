@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kodi Downloader &amp; Streamer</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">K</div>
+        <div>
+          <div class="brand-title">KodiStream</div>
+          <div class="brand-sub">Multiplatform Runner</div>
+        </div>
+      </div>
+
+      <button id="btn-open-install" class="btn btn-primary btn-block">+ Install Kodi Plugin</button>
+
+      <nav class="nav-tabs">
+        <button class="nav-btn active" data-view="browse">Browse Plugins</button>
+        <button class="nav-btn" data-view="direct">Direct URL</button>
+        <button class="nav-btn" data-view="downloads">
+          Downloads <span id="dl-badge" class="badge hidden">0</span>
+        </button>
+        <button class="nav-btn" data-view="settings">App Settings</button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span>Video Plugins</span>
+          <button id="btn-refresh-addons" class="icon-btn" title="Refresh plugins">↻</button>
+        </div>
+        <div id="plugin-list" class="addon-list"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span>Script Modules</span>
+        </div>
+        <div id="module-list" class="addon-list compact"></div>
+      </div>
+
+      <div class="sidebar-footer" id="sys-summary">Loading system info…</div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-area">
+      <!-- Browse View -->
+      <section id="view-browse" class="view active">
+        <header class="topbar">
+          <div class="nav-controls">
+            <button id="btn-back" class="btn btn-ghost" disabled>← Back</button>
+            <button id="btn-reload-dir" class="btn btn-ghost" disabled>↻ Reload</button>
+          </div>
+          <div id="breadcrumbs" class="breadcrumbs">Select a Kodi plugin from the sidebar</div>
+          <div class="topbar-actions">
+            <button id="btn-toggle-logs" class="btn btn-ghost hidden">Logs</button>
+          </div>
+        </header>
+
+        <div id="plugin-banner" class="plugin-banner hidden"></div>
+        <div id="logs-panel" class="logs-panel hidden"></div>
+
+        <div id="browse-content" class="browse-grid">
+          <div class="empty-state">
+            <h2>Welcome to KodiStream</h2>
+            <p>Install a Kodi video plugin (<code>.zip</code> or local folder) from the sidebar, or open an existing plugin to browse, stream directly, or download videos.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Direct URL View -->
+      <section id="view-direct" class="view">
+        <header class="topbar">
+          <h2>Direct Stream or Download URL</h2>
+        </header>
+        <div class="card form-card">
+          <p class="muted">Paste any <code>plugin://...</code> URL or direct media URL (<code>.mp4</code>, <code>.m3u8</code>, <code>.mkv</code>, including Kodi pipe headers like <code>url|User-Agent=...&amp;Referer=...</code>).</p>
+          <div class="field">
+            <label for="direct-url">Video or Plugin URL</label>
+            <input id="direct-url" type="text" placeholder="https://example.com/video.m3u8|Referer=https://example.com" />
+          </div>
+          <div class="field">
+            <label for="direct-title">Title (optional)</label>
+            <input id="direct-title" type="text" placeholder="My Video" />
+          </div>
+          <div class="btn-row">
+            <button id="btn-direct-stream" class="btn btn-primary">▶ Stream Now</button>
+            <button id="btn-direct-external" class="btn btn-secondary">Open in External Player</button>
+            <button id="btn-direct-download" class="btn btn-accent">⬇ Download Video</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Downloads View -->
+      <section id="view-downloads" class="view">
+        <header class="topbar">
+          <h2>Downloads</h2>
+          <button id="btn-refresh-downloads" class="btn btn-ghost">↻ Refresh</button>
+        </header>
+        <div id="downloads-list" class="downloads-list"></div>
+      </section>
+
+      <!-- App Settings View -->
+      <section id="view-settings" class="view">
+        <header class="topbar">
+          <h2>Application Settings</h2>
+        </header>
+        <div class="card form-card">
+          <div class="field">
+            <label for="cfg-download-dir">Download Folder</label>
+            <input id="cfg-download-dir" type="text" />
+          </div>
+          <div class="field">
+            <label for="cfg-external-player">Preferred External Player</label>
+            <select id="cfg-external-player">
+              <option value="auto">Auto-detect (mpv / vlc / ffplay)</option>
+              <option value="mpv">MPV</option>
+              <option value="vlc">VLC</option>
+              <option value="ffplay">FFplay</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="cfg-timeout">Plugin Timeout (seconds)</label>
+              <input id="cfg-timeout" type="number" min="5" max="300" />
+            </div>
+            <div class="field">
+              <label for="cfg-segments">Concurrent HLS Segments</label>
+              <input id="cfg-segments" type="number" min="1" max="12" />
+            </div>
+          </div>
+          <div class="field checkbox-field">
+            <label>
+              <input id="cfg-verify-ssl" type="checkbox" />
+              Verify SSL certificates for upstream streams
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-save-config" class="btn btn-primary">Save Settings</button>
+          </div>
+          <hr />
+          <h3>Detected Environment</h3>
+          <div id="env-details" class="muted"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Player Modal -->
+  <div id="player-modal" class="modal hidden">
+    <div class="modal-card modal-player">
+      <div class="modal-header">
+        <h3 id="player-title">Now Playing</h3>
+        <button id="btn-close-player" class="icon-btn">✕</button>
+      </div>
+      <div class="video-wrap">
+        <video id="video-el" controls playsinline autoplay></video>
+      </div>
+      <div id="player-notice" class="player-notice hidden"></div>
+      <div class="player-controls">
+        <button id="btn-player-proxy" class="btn btn-ghost active-mode">Direct Proxy</button>
+        <button id="btn-player-transcode" class="btn btn-ghost hidden">FFmpeg Remux (MKV/TS)</button>
+        <button id="btn-player-external" class="btn btn-secondary">Open External Player</button>
+        <a id="btn-player-m3u" class="btn btn-ghost" download>Download .m3u</a>
+        <button id="btn-player-download" class="btn btn-accent">⬇ Download Video</button>
+      </div>
+      <details class="stream-details">
+        <summary>Resolved Stream Details</summary>
+        <pre id="player-meta"></pre>
+      </details>
+    </div>
+  </div>
+
+  <!-- Install Addon Modal -->
+  <div id="install-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Install Kodi Plugin or Module</h3>
+        <button id="btn-close-install" class="icon-btn">✕</button>
+      </div>
+      <div id="dropzone" class="dropzone">
+        <p><strong>Drag &amp; drop</strong> a Kodi addon <code>.zip</code> file here</p>
+        <p class="muted">or</p>
+        <label class="btn btn-primary file-label">
+          Choose .zip File
+          <input id="zip-file-input" type="file" accept=".zip" hidden />
+        </label>
+      </div>
+      <div class="divider">OR install from local path</div>
+      <div class="field">
+        <label for="install-local-path">Local .zip or Addon Folder Path</label>
+        <div class="inline-group">
+          <input id="install-local-path" type="text" placeholder="C:\path\to\plugin.video.example" />
+          <button id="btn-install-path" class="btn btn-secondary">Install</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Prompt Modal (Keyboard / Select) -->
+  <div id="prompt-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="prompt-heading">Input Required</h3>
+        <button id="btn-close-prompt" class="icon-btn">✕</button>
+      </div>
+      <div id="prompt-body"></div>
+      <div class="btn-row right">
+        <button id="btn-cancel-prompt" class="btn btn-ghost">Cancel</button>
+        <button id="btn-submit-prompt" class="btn btn-primary">Submit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Addon Settings Modal -->
+  <div id="addon-settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="addon-settings-title">Addon Settings</h3>
+        <button id="btn-close-addon-settings" class="icon-btn">✕</button>
+      </div>
+      <div id="addon-settings-body" class="addon-settings-body"></div>
+      <div class="btn-row right">
+        <button id="btn-save-addon-settings" class="btn btn-primary">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+</body>
+</html>

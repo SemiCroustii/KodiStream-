@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings>
+  <category label="Playback">
+    <setting id="prefer_hls" type="bool" label="Prefer HLS streams when available" default="true"/>
+    <setting id="user_agent" type="text" label="Custom User-Agent" default="KodiSamplePlugin/1.0"/>
+  </category>
+</settings>

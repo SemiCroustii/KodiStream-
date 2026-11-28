@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="plugin.video.sample" name="Open Sample Videos" version="1.0.0" provider-name="KodiStream">
+  <requires>
+    <import addon="xbmc.python" version="3.0.0"/>
+  </requires>
+  <extension point="xbmc.python.pluginsource" library="default.py">
+    <provides>video</provides>
+  </extension>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en_GB">Open-licensed sample movies and HLS test streams</summary>
+    <description lang="en_GB">A sample Kodi video plugin demonstrating folder browsing, search prompts, settings, direct MP4s, and HLS streaming.</description>
+    <platform>all</platform>
+  </extension>
+</addon>

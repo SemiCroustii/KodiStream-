@@ -1,0 +1,392 @@
+"""Automated test suite for kodi_downloader."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from kodi_downloader.addon_meta import parse_addon_xml
+from kodi_downloader.downloader import DownloadManager
+from kodi_downloader.paths import sanitize_filename, translate_special_path
+from kodi_downloader.plugins import AddonInstallError, PluginManager
+from kodi_downloader.runner import PluginRunner
+from kodi_downloader.server import create_server
+
+
+class _MockMediaHandler(BaseHTTPRequestHandler):
+    expected_ua = "KodiTestAgent/9.0"
+    mp4_payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 1024  # ~36 KB
+    seg1 = b"SEGMENT_ONE_DATA_" * 64
+    seg2 = b"SEGMENT_TWO_DATA_" * 64
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        ua = self.headers.get("User-Agent", "")
+        if self.path == "/protected.mp4":
+            if ua != self.expected_ua:
+                self.send_response(403)
+                self.end_headers()
+                return
+            range_hdr = self.headers.get("Range")
+            total = len(self.mp4_payload)
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[len("bytes=") :]
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+                chunk = self.mp4_payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(self.mp4_payload)
+            return
+
+        if self.path == "/master.m3u8":
+            body = (
+                "#EXTM3U\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=1200000\n"
+                "/media/playlist.m3u8\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/media/playlist.m3u8":
+            body = (
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-TARGETDURATION:4\n"
+                "#EXTINF:4.0,\n"
+                "seg1.ts\n"
+                "#EXTINF:4.0,\n"
+                "seg2.ts\n"
+                "#EXT-X-ENDLIST\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/media/seg1.ts":
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", str(len(self.seg1)))
+            self.end_headers()
+            self.wfile.write(self.seg1)
+            return
+
+        if self.path == "/media/seg2.ts":
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", str(len(self.seg2)))
+            self.end_headers()
+            self.wfile.write(self.seg2)
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+
+class KodiDownloaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name) / "appdata"
+        self.dl_dir = Path(self._tmp.name) / "downloads"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.dl_dir.mkdir(parents=True, exist_ok=True)
+
+        self.media_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockMediaHandler)
+        self.media_port = self.media_server.server_address[1]
+        self.media_thread = threading.Thread(target=self.media_server.serve_forever, daemon=True)
+        self.media_thread.start()
+
+    def tearDown(self) -> None:
+        self.media_server.shutdown()
+        self.media_server.server_close()
+        self._tmp.cleanup()
+
+    def _create_test_plugin_and_module(self) -> tuple[Path, Path]:
+        # Create a script.module helper zip
+        mod_dir = Path(self._tmp.name) / "src_mod" / "script.module.testhelper"
+        (mod_dir / "lib").mkdir(parents=True)
+        (mod_dir / "addon.xml").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<addon id="script.module.testhelper" name="Test Helper" version="1.0.0" provider-name="Test">
+  <extension point="xbmc.python.module" library="lib"/>
+</addon>""",
+            encoding="utf-8",
+        )
+        (mod_dir / "lib" / "testhelper_mod.py").write_text(
+            "def greet(name):\n    return f'Hello {name}'\n",
+            encoding="utf-8",
+        )
+        mod_zip = Path(self._tmp.name) / "script.module.testhelper.zip"
+        with zipfile.ZipFile(mod_zip, "w") as zf:
+            for p in mod_dir.rglob("*"):
+                if p.is_file():
+                    zf.write(p, f"script.module.testhelper/{p.relative_to(mod_dir)}")
+
+        # Create a video plugin zip using Kodi APIs + testhelper_mod + local mock media server
+        plug_dir = Path(self._tmp.name) / "src_plug" / "plugin.video.tester"
+        (plug_dir / "resources").mkdir(parents=True)
+        (plug_dir / "addon.xml").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<addon id="plugin.video.tester" name="Tester Video" version="2.1.0" provider-name="QA">
+  <requires>
+    <import addon="xbmc.python" version="3.0.0"/>
+    <import addon="script.module.testhelper" version="1.0.0"/>
+  </requires>
+  <extension point="xbmc.python.pluginsource" library="default.py">
+    <provides>video</provides>
+  </extension>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en">Test summary</summary>
+  </extension>
+</addon>""",
+            encoding="utf-8",
+        )
+        (plug_dir / "resources" / "settings.xml").write_text(
+            """<settings><category label="General">
+  <setting id="ua" type="text" label="UA" default="KodiTestAgent/9.0"/>
+</category></settings>""",
+            encoding="utf-8",
+        )
+        (plug_dir / "default.py").write_text(
+            f"""import sys
+from urllib.parse import parse_qsl
+import xbmc, xbmcaddon, xbmcgui, xbmcplugin, xbmcvfs
+import testhelper_mod
+
+addon = xbmcaddon.Addon()
+handle = int(sys.argv[1])
+params = dict(parse_qsl(sys.argv[2].lstrip("?")))
+action = params.get("action")
+
+if action == "search":
+    kb = xbmc.Keyboard("", "Enter search term")
+    kb.doModal()
+    if kb.isConfirmed():
+        q = kb.getText()
+        li = xbmcgui.ListItem(label=testhelper_mod.greet(q))
+        li.setProperty("IsPlayable", "true")
+        xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=play_mp4", li, isFolder=False)
+    xbmcplugin.endOfDirectory(handle)
+elif action == "choose":
+    idx = xbmcgui.Dialog().select("Pick Quality", ["720p MP4", "HLS Stream"])
+    if idx == 1:
+        li = xbmcgui.ListItem(path="http://127.0.0.1:{self.media_port}/master.m3u8")
+        xbmcplugin.setResolvedUrl(handle, True, li)
+    elif idx == 0:
+        ua = addon.getSetting("ua")
+        li = xbmcgui.ListItem(path=f"http://127.0.0.1:{self.media_port}/protected.mp4|User-Agent={{ua}}")
+        xbmcplugin.setResolvedUrl(handle, True, li)
+elif action == "play_mp4":
+    ua = addon.getSetting("ua")
+    with xbmcvfs.File("special://profile/last.txt", "w") as f:
+        f.write("played")
+    li = xbmcgui.ListItem(label="Protected MP4", path=f"http://127.0.0.1:{self.media_port}/protected.mp4|User-Agent={{ua}}")
+    xbmcplugin.setResolvedUrl(handle, True, li)
+else:
+    li1 = xbmcgui.ListItem(label="Protected MP4")
+    li1.setProperty("IsPlayable", "true")
+    xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=play_mp4", li1, isFolder=False)
+
+    li2 = xbmcgui.ListItem(label="Search Folder")
+    xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=search", li2, isFolder=True)
+
+    li3 = xbmcgui.ListItem(label="Choose Quality")
+    li3.setProperty("IsPlayable", "true")
+    xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=choose", li3, isFolder=False)
+    xbmcplugin.endOfDirectory(handle)
+""",
+            encoding="utf-8",
+        )
+
+        plug_zip = Path(self._tmp.name) / "plugin.video.tester.zip"
+        with zipfile.ZipFile(plug_zip, "w") as zf:
+            for p in plug_dir.rglob("*"):
+                if p.is_file():
+                    zf.write(p, f"plugin.video.tester/{p.relative_to(plug_dir)}")
+        return mod_zip, plug_zip
+
+    def test_paths_and_sanitization(self) -> None:
+        self.assertEqual(sanitize_filename('A<b>C:D/E\\F|G?H*I'), "A_b_C_D_E_F_G_H_I")
+        self.assertEqual(sanitize_filename("CON"), "_CON")
+        resolved = translate_special_path("special://profile/cache.json", data_dir=self.data_dir, addon_id="plugin.video.x")
+        self.assertTrue(resolved.endswith(str(Path("addon_data") / "plugin.video.x" / "cache.json")))
+
+    def test_zip_slip_blocked(self) -> None:
+        bad_zip = Path(self._tmp.name) / "bad.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../../evil.txt", "boom")
+        pm = PluginManager(self.data_dir)
+        with self.assertRaises(AddonInstallError):
+            pm.install_zip(bad_zip)
+
+    def test_plugin_install_browse_prompts_and_resolve(self) -> None:
+        mod_zip, plug_zip = self._create_test_plugin_and_module()
+        pm = PluginManager(self.data_dir)
+        pm.install_zip(plug_zip)
+
+        # Missing dependency reported before module is installed
+        addons_before = {a["addon_id"]: a for a in pm.list_addons()}
+        self.assertIn("script.module.testhelper", addons_before["plugin.video.tester"]["missing_dependencies"])
+
+        pm.install_zip(mod_zip)
+        addons_after = {a["addon_id"]: a for a in pm.list_addons()}
+        self.assertEqual(addons_after["plugin.video.tester"]["missing_dependencies"], [])
+
+        runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        root = runner.run("plugin://plugin.video.tester/")
+        self.assertEqual(len(root.items), 3)
+        self.assertEqual(root.items[0]["label"], "Protected MP4")
+
+        # Keyboard prompt flow
+        prompt_res = runner.run("plugin://plugin.video.tester/?action=search")
+        self.assertIsNotNone(prompt_res.prompt)
+        self.assertEqual(prompt_res.prompt["type"], "input")
+
+        searched = runner.run("plugin://plugin.video.tester/?action=search", inputs=["Kodi"])
+        self.assertEqual(searched.items[0]["label"], "Hello Kodi")
+
+        # Select prompt + stream resolve
+        sel_prompt = runner.resolve_stream("plugin://plugin.video.tester/?action=choose")
+        self.assertEqual(sel_prompt["status"], "prompt")
+        self.assertEqual(sel_prompt["prompt"]["type"], "select")
+
+        sel_hls = runner.resolve_stream("plugin://plugin.video.tester/?action=choose", inputs=[1])
+        self.assertEqual(sel_hls["status"], "resolved")
+        self.assertTrue(sel_hls["is_hls"])
+
+        # xbmcvfs File write + pipe header resolution
+        mp4_res = runner.resolve_stream("plugin://plugin.video.tester/?action=play_mp4")
+        self.assertEqual(mp4_res["headers"]["User-Agent"], "KodiTestAgent/9.0")
+        self.assertTrue((self.data_dir / "userdata" / "addon_data" / "plugin.video.tester" / "last.txt").exists())
+
+    def test_sample_plugin_folder_install(self) -> None:
+        sample_dir = Path(__file__).resolve().parent.parent / "examples" / "plugin.video.sample"
+        meta = parse_addon_xml(sample_dir)
+        self.assertEqual(meta.addon_id, "plugin.video.sample")
+
+        pm = PluginManager(self.data_dir)
+        pm.install_folder(sample_dir)
+        runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        root = runner.run("plugin://plugin.video.sample/")
+        self.assertEqual(len(root.items), 3)
+        self.assertEqual(root.items[0]["label"], "Open Movies")
+        self.assertTrue(root.items[0]["url"].startswith("plugin://plugin.video.sample/"))
+
+        movies = runner.run(root.items[0]["url"])
+        self.assertGreaterEqual(len(movies.items), 2)
+        self.assertTrue(movies.items[0]["url"].startswith("plugin://plugin.video.sample/"))
+
+    def test_server_proxy_range_and_hls_rewriting(self) -> None:
+        mod_zip, plug_zip = self._create_test_plugin_and_module()
+        server = create_server("127.0.0.1", 0, data_dir=self.data_dir)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            server.app_ctx.plugins.install_zip(mod_zip)
+            server.app_ctx.plugins.install_zip(plug_zip)
+            server.app_ctx.config.update(download_dir=str(self.dl_dir))
+
+            # Prepare MP4 stream through API
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stream/prepare",
+                data=json.dumps({"url": "plugin://plugin.video.tester/?action=play_mp4"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                prep = json.loads(resp.read().decode())
+            self.assertEqual(prep["status"], "resolved")
+
+            # Fetch byte range via proxy (verifies server injects User-Agent header and returns 206)
+            range_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{prep['proxy_url']}",
+                headers={"Range": "bytes=10-29"},
+            )
+            with urllib.request.urlopen(range_req) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), _MockMediaHandler.mp4_payload[10:30])
+
+            # Prepare HLS stream and verify manifest URI rewriting
+            req_hls = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stream/prepare",
+                data=json.dumps({"url": f"http://127.0.0.1:{self.media_port}/master.m3u8"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_hls) as resp:
+                prep_hls = json.loads(resp.read().decode())
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{prep_hls['proxy_url']}") as resp:
+                master_text = resp.read().decode()
+            self.assertIn(f"/api/proxy/{prep_hls['token']}?target=", master_text)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_direct_and_hls_downloads(self) -> None:
+        mod_zip, plug_zip = self._create_test_plugin_and_module()
+        pm = PluginManager(self.data_dir)
+        pm.install_zip(mod_zip)
+        pm.install_zip(plug_zip)
+
+        dm = DownloadManager(data_dir=self.data_dir)
+        dm.config.update(download_dir=str(self.dl_dir))
+
+        # 1. Direct MP4 resolved from plugin:// with custom User-Agent
+        t1 = dm.start_download("plugin://plugin.video.tester/?action=play_mp4", title="Protected Video")
+        final1 = self._wait_download(dm, t1["id"])
+        self.assertEqual(final1["status"], "completed")
+        self.assertEqual(Path(final1["output_path"]).read_bytes(), _MockMediaHandler.mp4_payload)
+
+        # 2. HLS download assembled from segments
+        t2 = dm.start_download(f"http://127.0.0.1:{self.media_port}/master.m3u8", title="HLS Test")
+        final2 = self._wait_download(dm, t2["id"])
+        self.assertEqual(final2["status"], "completed")
+        self.assertEqual(
+            Path(final2["output_path"]).read_bytes(),
+            _MockMediaHandler.seg1 + _MockMediaHandler.seg2,
+        )
+
+    @staticmethod
+    def _wait_download(dm: DownloadManager, task_id: str, timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            task = dm.get_task(task_id)
+            if task and task["status"] in ("completed", "failed", "cancelled"):
+                return task
+            time.sleep(0.1)
+        raise AssertionError(f"Download {task_id} did not finish within {timeout}s")
+
+
+if __name__ == "__main__":
+    unittest.main()

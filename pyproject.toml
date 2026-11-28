@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kodi-downloader"
+version = "0.1.0"
+description = "Multiplatform Kodi plugin runner, video streamer, and downloader with a local Web UI and CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+plugins = [
+    "requests>=2.31.0",
+    "beautifulsoup4>=4.12.0",
+    "six>=1.16.0",
+    "urllib3>=2.0.0",
+    "lxml>=5.0.0",
+    "cryptography>=42.0.0",
+]
+
+[project.scripts]
+kodi-downloader = "kodi_downloader.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kodi_downloader*"]
+
+[tool.setuptools.package-data]
+kodi_downloader = ["web/*"]

@@ -1,0 +1,15 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#30001"
+msgid "Open Movies"
+msgstr ""
+
+msgctxt "#30002"
+msgid "HLS Test Streams"
+msgstr ""
+
+msgctxt "#30003"
+msgid "Search Catalog"
+msgstr ""
