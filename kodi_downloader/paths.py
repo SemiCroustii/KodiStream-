@@ -56,6 +56,11 @@ def get_temp_dir(data_dir: Path | None = None) -> Path:
 
 def get_default_downloads_dir(data_dir: Path | None = None) -> Path:
     """Return the default downloads directory, falling back inside data_dir if ~/Downloads is inaccessible."""
+    env_dir = os.environ.get("KODI_DOWNLOADER_DOWNLOAD_DIR")
+    if env_dir:
+        custom = Path(env_dir).expanduser().resolve()
+        custom.mkdir(parents=True, exist_ok=True)
+        return custom
     preferred = Path.home() / "Downloads" / APP_NAME
     try:
         preferred.mkdir(parents=True, exist_ok=True)

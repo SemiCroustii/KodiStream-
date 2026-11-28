@@ -77,3 +77,16 @@ python -m kodi_downloader download "plugin://plugin.video.sample/?action=play&id
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## Docker Compose
+
+Build and start the container (includes `ffmpeg` and all optional plugin dependencies):
+
+```bash
+docker compose up -d --build
+```
+
+Then open `http://localhost:8765/`.
+- Installed plugins, settings, and download history persist in `./docker-data`.
+- Downloaded videos are saved to `./downloads`.
+- Override the exposed port with `KODI_PORT=9000 docker compose up -d`.

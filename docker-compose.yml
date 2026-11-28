@@ -1,0 +1,27 @@
+services:
+  kodi-downloader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kodi-downloader
+    ports:
+      - "${KODI_PORT:-8765}:8765"
+    environment:
+      KODI_DOWNLOADER_HOME: /data
+      KODI_DOWNLOADER_DOWNLOAD_DIR: /downloads
+    volumes:
+      - ./docker-data:/data
+      - ./downloads:/downloads
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/system', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
