@@ -45,13 +45,16 @@ import sys
 shim_dir = os.environ["KODI_SHIM_DIR"]
 pkg_root = os.environ["KODI_PKG_ROOT"]
 addon_dir = os.environ["KODI_SHIM_ADDON_PATH"]
+fallbacks_dir = os.environ.get("KODI_FALLBACKS_DIR", "")
 extra_paths = [p for p in os.environ.get("KODI_MODULE_PATHS", "").split(os.pathsep) if p]
 
-# Ensure Kodi shims and addon paths lead sys.path
+# Ensure Kodi shims and addon paths lead sys.path, while fallbacks sit after installed modules
 for p in reversed([shim_dir, addon_dir, *extra_paths, pkg_root]):
     if p in sys.path:
         sys.path.remove(p)
     sys.path.insert(0, p)
+if fallbacks_dir and fallbacks_dir not in sys.path:
+    sys.path.append(fallbacks_dir)
 
 entry_point = sys.argv[1]
 sys.argv = sys.argv[2:]
@@ -82,6 +85,7 @@ class PluginRunner:
         self.plugins = plugin_manager or PluginManager(self.data_dir)
         self.config = config_store or ConfigStore(self.data_dir)
         self.shim_dir = Path(__file__).resolve().parent / "kodi_shim"
+        self.fallbacks_dir = Path(__file__).resolve().parent / "kodi_fallbacks"
         self.pkg_root = Path(__file__).resolve().parent.parent
 
     def run(
@@ -121,6 +125,7 @@ class PluginRunner:
 
         env = os.environ.copy()
         env["KODI_SHIM_DIR"] = str(self.shim_dir)
+        env["KODI_FALLBACKS_DIR"] = str(self.fallbacks_dir)
         env["KODI_PKG_ROOT"] = str(self.pkg_root)
         env["KODI_MODULE_PATHS"] = os.pathsep.join(module_paths)
         env["KODI_SHIM_OUTPUT_FILE"] = str(output_file)
@@ -134,12 +139,15 @@ class PluginRunner:
         pp_parts = [str(self.shim_dir), str(self.pkg_root), meta.path, *module_paths]
         if existing_pp:
             pp_parts.append(existing_pp)
+        pp_parts.append(str(self.fallbacks_dir))
         env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
         try:
             proc = subprocess.run(
                 [
                     sys.executable,
+                    "-W",
+                    "ignore::SyntaxWarning",
                     "-c",
                     _BOOTSTRAP_SCRIPT,
                     meta.entry_point,
@@ -249,10 +257,15 @@ class PluginRunner:
                 resolved = run_res.resolved_url
                 last_item_meta = resolved
                 props = resolved.get("properties") or {}
-                stream_headers = props.get("inputstream.adaptive.stream_headers", "")
-                if stream_headers:
-                    parsed_props = parse_kodi_stream_url(f"http://dummy|{stream_headers}")
-                    extra_headers.update(parsed_props.headers)
+                for hdr_prop in (
+                    "inputstream.adaptive.stream_headers",
+                    "inputstream.adaptive.manifest_headers",
+                    "inputstream.adaptive.common_headers",
+                ):
+                    stream_headers = props.get(hdr_prop, "")
+                    if stream_headers:
+                        parsed_props = parse_kodi_stream_url(f"http://dummy|{stream_headers}")
+                        extra_headers.update(parsed_props.headers)
                 current_url = resolved.get("url") or resolved.get("path") or ""
                 continue
 
@@ -274,6 +287,14 @@ class PluginRunner:
                     "notifications": notifications,
                 }
 
-            raise PluginExecutionError(f"Plugin '{run_res.addon_id}' did not return a playable URL.")
+            note_text = "; ".join(
+                f"{n.get('heading', '')}: {n.get('message', '')}".strip(": ")
+                for n in notifications
+                if n.get("message") or n.get("heading")
+            )
+            detail = f" ({note_text})" if note_text else ""
+            raise PluginExecutionError(
+                f"Plugin '{run_res.addon_id}' did not return a playable URL{detail}."
+            )
 
         raise PluginExecutionError(f"Exceeded max plugin resolution hops ({max_hops}) for {target_url}")

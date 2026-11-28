@@ -67,6 +67,11 @@
         <div id="plugin-banner" class="plugin-banner hidden"></div>
         <div id="logs-panel" class="logs-panel hidden"></div>
 
+        <div id="browse-loading" class="loading-bar hidden">
+          <span class="spinner"></span>
+          <span id="browse-loading-text">Loading plugin…</span>
+        </div>
+
         <div id="browse-content" class="browse-grid">
           <div class="empty-state">
             <h2>Welcome to KodiStream</h2>
@@ -234,5 +239,11 @@
   </div>
 
   <div id="toast-container" class="toast-container"></div>
+  <div id="global-loading" class="global-loading hidden">
+    <div class="global-loading-pill">
+      <span class="spinner"></span>
+      <span id="global-loading-text">Working…</span>
+    </div>
+  </div>
 </body>
 </html>

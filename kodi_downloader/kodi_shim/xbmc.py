@@ -89,6 +89,50 @@ def getInfoLabel(infotag: str) -> str:
     return ""
 
 
+def getInfoImage(infotag: str) -> str:
+    return ""
+
+
+def getSkinDir() -> str:
+    return "skin.estuary"
+
+
+class VideoStreamDetail:
+    """Kodi 20/21 VideoStreamDetail container."""
+
+    def __init__(
+        self,
+        width: int = 0,
+        height: int = 0,
+        aspect: float = 0.0,
+        duration: int = 0,
+        codec: str = "",
+        stereoMode: str = "",
+        language: str = "",
+        hdrType: str = "",
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.aspect = aspect
+        self.duration = duration
+        self.codec = codec
+        self.stereoMode = stereoMode
+        self.language = language
+        self.hdrType = hdrType
+
+
+class AudioStreamDetail:
+    def __init__(self, channels: int = 2, codec: str = "", language: str = "") -> None:
+        self.channels = channels
+        self.codec = codec
+        self.language = language
+
+
+class SubtitleStreamDetail:
+    def __init__(self, language: str = "") -> None:
+        self.language = language
+
+
 def getLanguage(format: int = ENGLISH_NAME, region: bool = False) -> str:
     if format == ISO_639_1:
         return "en-US" if region else "en"

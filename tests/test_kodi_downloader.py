@@ -22,7 +22,9 @@ from kodi_downloader.server import create_server
 
 class _MockMediaHandler(BaseHTTPRequestHandler):
     expected_ua = "KodiTestAgent/9.0"
+    expected_referer = "https://hqporner.com/"
     mp4_payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 1024  # ~36 KB
+    thumb_bytes = b"\xff\xd8\xff\xe0MOCKJPEGDATA\xff\xd9"
     seg1 = b"SEGMENT_ONE_DATA_" * 64
     seg2 = b"SEGMENT_TWO_DATA_" * 64
 
@@ -31,6 +33,32 @@ class _MockMediaHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         ua = self.headers.get("User-Agent", "")
+        if self.path == "/thumb.jpg":
+            if ua != self.expected_ua or self.headers.get("Referer", "") != self.expected_referer:
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(self.thumb_bytes)))
+            self.end_headers()
+            self.wfile.write(self.thumb_bytes)
+            return
+
+        if self.path == "/embed/123":
+            html = (
+                b'<html><body><script>$("#jw").html("<video>'
+                b'<source src=\\"//127.0.0.1/low.mp4\\" type=\\"video/mp4\\" />'
+                b'<source src=\\"/protected.mp4\\" title=\\"1080p\\" type=\\"video/mp4\\" />'
+                b'");</script></body></html>'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         if self.path == "/protected.mp4":
             if ua != self.expected_ua:
                 self.send_response(403)
@@ -180,6 +208,7 @@ class KodiDownloaderTests(unittest.TestCase):
             f"""import sys
 from urllib.parse import parse_qsl
 import xbmc, xbmcaddon, xbmcgui, xbmcplugin, xbmcvfs
+import resolveurl
 import testhelper_mod
 
 addon = xbmcaddon.Addon()
@@ -205,6 +234,12 @@ elif action == "choose":
         ua = addon.getSetting("ua")
         li = xbmcgui.ListItem(path=f"http://127.0.0.1:{self.media_port}/protected.mp4|User-Agent={{ua}}")
         xbmcplugin.setResolvedUrl(handle, True, li)
+elif action == "play_resolveurl":
+    link = resolveurl.HostedMediaFile("http://127.0.0.1:{self.media_port}/embed/123").resolve()
+    base_link = link.split("|", 1)[0]
+    ua = addon.getSetting("ua")
+    li = xbmcgui.ListItem(label="Resolved Video", path=f"{{base_link}}|User-Agent={{ua}}")
+    xbmcplugin.setResolvedUrl(handle, True, li)
 elif action == "play_mp4":
     ua = addon.getSetting("ua")
     with xbmcvfs.File("special://profile/last.txt", "w") as f:
@@ -213,6 +248,7 @@ elif action == "play_mp4":
     xbmcplugin.setResolvedUrl(handle, True, li)
 else:
     li1 = xbmcgui.ListItem(label="Protected MP4")
+    li1.setArt({{"thumb": "http://127.0.0.1:{self.media_port}/thumb.jpg|Referer=https://hqporner.com/&User-Agent=KodiTestAgent/9.0"}})
     li1.setProperty("IsPlayable", "true")
     xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=play_mp4", li1, isFolder=False)
 
@@ -222,6 +258,10 @@ else:
     li3 = xbmcgui.ListItem(label="Choose Quality")
     li3.setProperty("IsPlayable", "true")
     xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=choose", li3, isFolder=False)
+
+    li4 = xbmcgui.ListItem(label="ResolveURL Embed")
+    li4.setProperty("IsPlayable", "true")
+    xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=play_resolveurl", li4, isFolder=False)
     xbmcplugin.endOfDirectory(handle)
 """,
             encoding="utf-8",
@@ -263,7 +303,7 @@ else:
 
         runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
         root = runner.run("plugin://plugin.video.tester/")
-        self.assertEqual(len(root.items), 3)
+        self.assertEqual(len(root.items), 4)
         self.assertEqual(root.items[0]["label"], "Protected MP4")
 
         # Keyboard prompt flow
@@ -287,6 +327,61 @@ else:
         mp4_res = runner.resolve_stream("plugin://plugin.video.tester/?action=play_mp4")
         self.assertEqual(mp4_res["headers"]["User-Agent"], "KodiTestAgent/9.0")
         self.assertTrue((self.data_dir / "userdata" / "addon_data" / "plugin.video.tester" / "last.txt").exists())
+
+    def test_kodi_builtin_addons_window_and_fallbacks(self) -> None:
+        plug_dir = Path(self._tmp.name) / "src_compat" / "plugin.video.compat"
+        plug_dir.mkdir(parents=True)
+        (plug_dir / "addon.xml").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<addon id="plugin.video.compat" name="Compat Test" version="1.0.0" provider-name="QA">
+  <extension point="xbmc.python.pluginsource" library="default.py">
+    <provides>video</provides>
+  </extension>
+</addon>""",
+            encoding="utf-8",
+        )
+        (plug_dir / "default.py").write_text(
+            """import sys
+import six
+from six.moves import urllib_parse
+import StorageServer
+import resolveurl
+import xbmc, xbmcaddon, xbmcgui, xbmcplugin
+
+kodiver = float(xbmcaddon.Addon("xbmc.addon").getAddonInfo("version")[:4])
+assert kodiver >= 20.0
+assert xbmc.getSkinDir() == "skin.estuary"
+
+win = xbmcgui.Window(10147)
+win.getControl(1).setLabel("Title")
+assert win.getControl(1).getLabel() == "Title"
+
+resolveurl.add_plugin_dirs("special://home/addons")
+sources = resolveurl.scrape_supported('<iframe src="https://example.com/embed/abc.mp4"></iframe>')
+assert len(sources) == 1 and sources[0].resolve() == "https://example.com/embed/abc.mp4"
+try:
+    resolveurl.HostedMediaFile("").resolve()
+    raise AssertionError("Expected ResolverError")
+except resolveurl.resolver.ResolverError:
+    pass
+
+cache = StorageServer.StorageServer("compat_test", 1)
+val = cache.cacheFunction(lambda x: x + "!", urllib_parse.unquote("ok"))
+
+li = xbmcgui.ListItem(label=f"{val}-{int(kodiver)}")
+tag = li.getVideoInfoTag()
+tag.addVideoStream(xbmc.VideoStreamDetail(width=1920, height=1080, codec="h264"))
+xbmcplugin.addDirectoryItem(int(sys.argv[1]), "http://example.com/v.mp4", li, isFolder=False)
+xbmcplugin.endOfDirectory(int(sys.argv[1]))
+""",
+            encoding="utf-8",
+        )
+        pm = PluginManager(self.data_dir)
+        pm.install_folder(plug_dir)
+        runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        res = runner.run("plugin://plugin.video.compat/")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(res.items[0]["label"], "ok!-21")
 
     def test_sample_plugin_folder_install(self) -> None:
         sample_dir = Path(__file__).resolve().parent.parent / "examples" / "plugin.video.sample"
@@ -316,6 +411,43 @@ else:
             server.app_ctx.plugins.install_zip(mod_zip)
             server.app_ctx.plugins.install_zip(plug_zip)
             server.app_ctx.config.update(download_dir=str(self.dl_dir))
+
+            # Verify Web UI serves loading indicators & URL hash routing
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+                html = resp.read().decode()
+            self.assertIn("browse-loading", html)
+            self.assertIn("global-loading", html)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/app.js") as resp:
+                js = resp.read().decode()
+            self.assertIn("updateUrlHash", js)
+            self.assertIn("restoreFromHash", js)
+
+            # Browse plugin and verify preview image with |Referer=...&User-Agent=... loads via /api/image-proxy
+            req_browse = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/browse",
+                data=json.dumps({"url": "plugin://plugin.video.tester/"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_browse) as resp:
+                browse_data = json.loads(resp.read().decode())
+            thumb_proxy = browse_data["items"][0]["art"]["thumb"]
+            self.assertTrue(thumb_proxy.startswith("/api/image-proxy?u="))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{thumb_proxy}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), _MockMediaHandler.thumb_bytes)
+
+            # Prepare ResolveURL embed stream through API
+            req_rurl = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stream/prepare",
+                data=json.dumps({"url": "plugin://plugin.video.tester/?action=play_resolveurl"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_rurl) as resp:
+                prep_rurl = json.loads(resp.read().decode())
+            self.assertEqual(prep_rurl["status"], "resolved")
+            self.assertTrue(prep_rurl["url"].endswith("/protected.mp4"))
 
             # Prepare MP4 stream through API
             req = urllib.request.Request(

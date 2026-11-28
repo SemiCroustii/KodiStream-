@@ -76,6 +76,25 @@ class InfoTagVideo:
     def setUniqueIDs(self, values: dict, defaultuniqueid: str = "") -> None:
         self._info["uniqueid"] = values
 
+    def setPath(self, path: str) -> None:
+        self._info["path"] = path
+
+    def addVideoStream(self, stream) -> None:
+        streams = self._info.setdefault("video_streams", [])
+        streams.append(
+            {
+                "width": getattr(stream, "width", 0),
+                "height": getattr(stream, "height", 0),
+                "codec": getattr(stream, "codec", ""),
+            }
+        )
+
+    def addAudioStream(self, stream) -> None:
+        pass
+
+    def addSubtitleStream(self, stream) -> None:
+        pass
+
 
 class ListItem:
     """Kodi xbmcgui.ListItem shim."""
@@ -304,6 +323,21 @@ class Dialog:
     ) -> str:
         return defaultt
 
+    def browseSingle(
+        self,
+        type: int,
+        heading: str,
+        shares: str,
+        mask: str = "",
+        useThumbs: bool = False,
+        treatAsFolder: bool = False,
+        defaultt: str = "",
+    ) -> str:
+        return self.browse(
+            type, heading, shares, mask=mask, useThumbs=useThumbs,
+            treatAsFolder=treatAsFolder, defaultt=defaultt,
+        )
+
     def textviewer(self, heading: str, text: str, usemono: bool = False) -> None:
         STATE.notifications.append(
             {"heading": str(heading), "message": str(text), "icon": "info"}
@@ -325,4 +359,66 @@ class DialogProgress:
 
 
 class DialogProgressBG(DialogProgress):
+    pass
+
+
+class _ControlStub:
+    def __init__(self, control_id: int = 0) -> None:
+        self.control_id = control_id
+        self._label = ""
+        self._text = ""
+
+    def setLabel(self, label: str) -> None:
+        self._label = str(label)
+
+    def getLabel(self) -> str:
+        return self._label
+
+    def setText(self, text: str) -> None:
+        self._text = str(text)
+
+    def getText(self) -> str:
+        return self._text
+
+
+class Window:
+    def __init__(self, existingWindowId: int = -1) -> None:
+        self.window_id = existingWindowId
+        self._controls: dict[int, _ControlStub] = {}
+        self._properties: dict[str, str] = {}
+
+    def getControl(self, iControlId: int) -> _ControlStub:
+        if iControlId not in self._controls:
+            self._controls[iControlId] = _ControlStub(iControlId)
+        return self._controls[iControlId]
+
+    def setProperty(self, key: str, value: str) -> None:
+        self._properties[str(key)] = str(value)
+
+    def getProperty(self, key: str) -> str:
+        return self._properties.get(str(key), "")
+
+    def clearProperty(self, key: str) -> None:
+        self._properties.pop(str(key), None)
+
+    def show(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def doModal(self) -> None:
+        pass
+
+
+class WindowDialog(Window):
+    pass
+
+
+class WindowXML(Window):
+    def __init__(self, xmlFilename: str = "", scriptPath: str = "", defaultSkin: str = "Default", defaultRes: str = "720p", isMedia: bool = False) -> None:
+        super().__init__()
+
+
+class WindowXMLDialog(WindowXML):
     pass

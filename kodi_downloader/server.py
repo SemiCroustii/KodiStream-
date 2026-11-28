@@ -23,12 +23,14 @@ from .streaming import (
     StreamRegistry,
     decode_target_url,
     detect_external_players,
+    encode_target_url,
     find_ffmpeg,
     generate_m3u_playlist,
     launch_external_player,
     open_upstream_stream,
     rewrite_m3u8_manifest,
 )
+from .stream_url import parse_kodi_stream_url
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -62,13 +64,17 @@ def _normalize_art_dict(addon_id: str, addon_path: str, art: dict | None) -> dic
         if not val:
             continue
         sval = str(val)
-        if sval.startswith(("http://", "https://", "data:")):
+        if sval.startswith(("http://", "https://")):
+            out[key] = f"/api/image-proxy?u={quote(encode_target_url(sval), safe='')}"
+        elif sval.startswith("data:"):
             out[key] = sval
         else:
             p = Path(sval)
             try:
-                rel = p.resolve().relative_to(base) if p.is_absolute() else p
-                out[key] = f"/api/addons/{quote(addon_id)}/asset?path={quote(rel.as_posix())}"
+                resolved = p.resolve() if p.is_absolute() else (base / p).resolve()
+                rel = resolved.relative_to(base)
+                if resolved.is_file():
+                    out[key] = f"/api/addons/{quote(addon_id)}/asset?path={quote(rel.as_posix())}"
             except ValueError:
                 pass
     return out
@@ -234,6 +240,14 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/downloads":
             self._send_json({"downloads": self.ctx.downloads.list_tasks()})
+            return
+
+        if path == "/api/image-proxy":
+            encoded = qs.get("u", [""])[0]
+            if not encoded:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Missing image URL")
+                return
+            self._handle_image_proxy(encoded)
             return
 
         if path.startswith("/api/proxy/"):
@@ -528,6 +542,35 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     # ------------------------------------------------------------------ Proxy helpers
+    def _handle_image_proxy(self, encoded_url: str) -> None:
+        try:
+            raw_url = decode_target_url(encoded_url)
+            parsed = parse_kodi_stream_url(raw_url)
+            if not parsed.url.startswith(("http://", "https://")):
+                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid image URL")
+                return
+            verify_ssl = self.ctx.config.get().verify_ssl
+            resp = open_upstream_stream(
+                parsed.url,
+                parsed.headers,
+                verify_ssl=verify_ssl,
+                timeout=12,
+            )
+            with resp:
+                ctype = resp.headers.get("Content-Type", "image/jpeg")
+                data = resp.read(10 * 1024 * 1024)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self._safe_write(data)
+        except urllib.error.HTTPError as exc:
+            self.send_response(exc.code)
+            self.end_headers()
+        except Exception:
+            self.send_error(HTTPStatus.BAD_GATEWAY, "Failed to fetch image")
+
     def _handle_stream_proxy(self, token: str, target_b64: str | None) -> None:
         session = self.ctx.streams.get(token)
         if not session:

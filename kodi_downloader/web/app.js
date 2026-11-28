@@ -32,7 +32,7 @@
     return data;
   }
 
-  function switchView(viewName) {
+  function switchView(viewName, syncHash = true) {
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === viewName);
     });
@@ -41,6 +41,58 @@
     });
     if (viewName === "downloads") {
       loadDownloads();
+    }
+    if (syncHash) {
+      updateUrlHash(viewName);
+    }
+  }
+
+  function setBrowseLoading(active, message = "Loading plugin…") {
+    $("#browse-loading-text").textContent = message;
+    $("#browse-loading").classList.toggle("hidden", !active);
+    $("#browse-content").classList.toggle("is-loading", active);
+  }
+
+  function setGlobalLoading(active, message = "Working…") {
+    $("#global-loading-text").textContent = message;
+    $("#global-loading").classList.toggle("hidden", !active);
+  }
+
+  function updateUrlHash(viewName, extra = {}) {
+    const params = new URLSearchParams();
+    if (viewName === "browse" && (extra.url || state.currentDir?.url)) {
+      const addonId = extra.addonId ?? state.currentAddonId;
+      const pluginUrl = extra.url ?? state.currentDir?.url;
+      const label = extra.label ?? state.currentDir?.label;
+      if (addonId) params.set("addon", addonId);
+      if (pluginUrl) params.set("url", pluginUrl);
+      if (label) params.set("label", label);
+    }
+    const qs = params.toString();
+    const nextHash = `#/${viewName}${qs ? `?${qs}` : ""}`;
+    if (window.location.hash !== nextHash) {
+      window.history.pushState(null, "", nextHash);
+    }
+  }
+
+  async function restoreFromHash() {
+    const raw = (window.location.hash || "#/browse").replace(/^#\/?/, "");
+    const [routePart, queryPart] = raw.split("?", 2);
+    const viewName = ["browse", "direct", "downloads", "settings"].includes(routePart)
+      ? routePart
+      : "browse";
+    const params = new URLSearchParams(queryPart || "");
+
+    switchView(viewName, false);
+    if (viewName === "browse") {
+      const pluginUrl = params.get("url");
+      const addonId = params.get("addon");
+      const label = params.get("label") || addonId || "Plugin";
+      if (pluginUrl && pluginUrl.startsWith("plugin://")) {
+        state.currentAddonId = addonId || pluginUrl.slice("plugin://".length).split("/")[0];
+        renderAddons();
+        await browseUrl(pluginUrl, label, [], false, false);
+      }
     }
   }
 
@@ -166,14 +218,15 @@
 
   // ---- Plugin Browsing ----
   function openPluginRoot(addon) {
-    switchView("browse");
+    switchView("browse", false);
     state.currentAddonId = addon.addon_id;
     state.history = [];
     renderAddons();
-    browseUrl(`plugin://${addon.addon_id}/`, addon.name, [], false);
+    browseUrl(`plugin://${addon.addon_id}/`, addon.name, [], false, true);
   }
 
-  async function browseUrl(pluginUrl, label, inputs = [], pushHistory = true) {
+  async function browseUrl(pluginUrl, label, inputs = [], pushHistory = true, syncHash = true) {
+    setBrowseLoading(true, `Loading ${cleanKodiText(label || "directory")}…`);
     try {
       const data = await api("/api/browse", {
         method: "POST",
@@ -183,7 +236,7 @@
 
       if (data.prompt) {
         openPromptModal(data.prompt, (answer) => {
-          browseUrl(pluginUrl, label, [...inputs, answer], pushHistory);
+          browseUrl(pluginUrl, label, [...inputs, answer], pushHistory, syncHash);
         });
         return;
       }
@@ -191,10 +244,20 @@
       if (pushHistory && state.currentDir) {
         state.history.push(state.currentDir);
       }
-      state.currentDir = { url: pluginUrl, label: label || data.category || data.addon_name, inputs };
+      const cleanLabel = cleanKodiText(label || data.category || data.addon_name);
+      state.currentDir = { url: pluginUrl, label: cleanLabel, inputs };
+      if (syncHash) {
+        updateUrlHash("browse", {
+          addonId: data.addon_id || state.currentAddonId,
+          url: pluginUrl,
+          label: cleanLabel,
+        });
+      }
       renderBrowseResult(data);
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      setBrowseLoading(false);
     }
   }
 
@@ -259,7 +322,8 @@
       const thumbUrl = item.art?.thumb || item.art?.poster || item.art?.icon || item.art?.fanart || "";
       const isFolder = Boolean(item.is_folder);
       const isPlayable = Boolean(item.is_playable) || (!isFolder && item.url && !item.url.startsWith("plugin://"));
-      const plot = item.info?.plot || item.info?.plotoutline || item.label2 || "";
+      const cleanLabel = cleanKodiText(item.label);
+      const plot = cleanKodiText(item.info?.plot || item.info?.plotoutline || item.label2 || "");
       const year = item.info?.year ? ` (${item.info.year})` : "";
 
       card.innerHTML = `
@@ -268,7 +332,7 @@
           <span class="type-pill">${isFolder ? "Folder" : "Video"}</span>
         </div>
         <div class="media-body">
-          <div class="media-title" title="${escapeHtml(item.label)}">${escapeHtml(item.label)}${escapeHtml(year)}</div>
+          <div class="media-title" title="${escapeHtml(cleanLabel)}">${escapeHtml(cleanLabel)}${escapeHtml(year)}</div>
           ${plot ? `<div class="media-plot">${escapeHtml(plot)}</div>` : ""}
           <div class="media-actions"></div>
         </div>
@@ -279,21 +343,21 @@
         const openBtn = document.createElement("button");
         openBtn.className = "btn btn-secondary btn-sm";
         openBtn.textContent = "Open Folder";
-        openBtn.addEventListener("click", () => browseUrl(item.url, item.label, [], true));
+        openBtn.addEventListener("click", () => browseUrl(item.url, cleanLabel, [], true));
         actions.appendChild(openBtn);
         card.querySelector(".media-thumb").addEventListener("click", () => {
-          browseUrl(item.url, item.label, [], true);
+          browseUrl(item.url, cleanLabel, [], true);
         });
       } else {
         const streamBtn = document.createElement("button");
         streamBtn.className = "btn btn-primary btn-sm";
         streamBtn.textContent = "▶ Stream";
-        streamBtn.addEventListener("click", () => prepareAndPlay(item.url, item.label));
+        streamBtn.addEventListener("click", () => prepareAndPlay(item.url, cleanLabel));
 
         const dlBtn = document.createElement("button");
         dlBtn.className = "btn btn-accent btn-sm";
         dlBtn.textContent = "⬇ Download";
-        dlBtn.addEventListener("click", () => startDownload(item.url, item.label));
+        dlBtn.addEventListener("click", () => startDownload(item.url, cleanLabel));
 
         actions.appendChild(streamBtn);
         actions.appendChild(dlBtn);
@@ -303,12 +367,12 @@
           extBtn.className = "btn btn-ghost btn-sm";
           extBtn.title = "Open in external player (VLC / mpv)";
           extBtn.textContent = "↗ Player";
-          extBtn.addEventListener("click", () => openExternal(item.url, item.label));
+          extBtn.addEventListener("click", () => openExternal(item.url, cleanLabel));
           actions.appendChild(extBtn);
         }
 
         card.querySelector(".media-thumb").addEventListener("click", () => {
-          prepareAndPlay(item.url, item.label);
+          prepareAndPlay(item.url, cleanLabel);
         });
       }
 
@@ -318,6 +382,7 @@
 
   // ---- Streaming ----
   async function prepareAndPlay(url, title, inputs = []) {
+    setGlobalLoading(true, `Resolving stream: ${cleanKodiText(title || "Video")}…`);
     try {
       const data = await api("/api/stream/prepare", {
         method: "POST",
@@ -333,7 +398,7 @@
       }
 
       if (data.status === "directory") {
-        switchView("browse");
+        switchView("browse", false);
         renderBrowseResult({ ...data, addon_name: title });
         return;
       }
@@ -341,6 +406,8 @@
       openPlayerModal(data);
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      setGlobalLoading(false);
     }
   }
 
@@ -440,16 +507,47 @@
 
   // ---- Downloads ----
   async function startDownload(url, title, inputs = []) {
+    setGlobalLoading(true, `Preparing download: ${cleanKodiText(title || "Video")}…`);
     try {
+      let downloadUrl = url;
+      let downloadTitle = cleanKodiText(title);
+      let headers = {};
+
+      if (url.startsWith("plugin://")) {
+        const prep = await api("/api/stream/prepare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, title: downloadTitle, inputs }),
+        });
+
+        if (prep.status === "prompt") {
+          setGlobalLoading(false);
+          openPromptModal(prep.prompt, (answer) => {
+            startDownload(url, title, [...inputs, answer]);
+          });
+          return;
+        }
+        if (prep.status === "directory") {
+          switchView("browse", false);
+          renderBrowseResult({ ...prep, addon_name: downloadTitle });
+          return;
+        }
+        downloadUrl = prep.raw_url || prep.url;
+        downloadTitle = prep.title || downloadTitle;
+        headers = prep.headers || {};
+      }
+
       const data = await api("/api/downloads", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, title, inputs }),
+        body: JSON.stringify({ url: downloadUrl, title: downloadTitle, headers, inputs }),
       });
       toast(`Download queued: ${data.download.title}`, "success");
       loadDownloads();
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      setGlobalLoading(false);
     }
   }
 
@@ -696,6 +794,13 @@
     $("#addon-settings-modal").classList.add("hidden");
   }
 
+  function cleanKodiText(str) {
+    return String(str ?? "")
+      .replace(/\[CR\]/gi, "\n")
+      .replace(/\[\/?(?:COLOR|B|I|LIGHT|UPPERCASE|LOWERCASE|CAPITALIZE)(?:\s+[^\]]+)?\]/gi, "")
+      .trim();
+  }
+
   function escapeHtml(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -804,6 +909,11 @@
     );
     $("#btn-save-addon-settings").addEventListener("click", saveAddonSettings);
 
+    window.addEventListener("popstate", () => {
+      restoreFromHash();
+    });
+
     await Promise.all([loadSystem(), loadAddons(), loadDownloads()]);
+    await restoreFromHash();
   });
 })();

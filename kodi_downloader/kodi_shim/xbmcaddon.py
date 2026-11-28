@@ -15,6 +15,16 @@ from kodi_downloader.paths import get_addon_data_dir, get_addons_dir
 from _bridge import STATE
 
 
+_BUILTIN_ADDONS = {
+    "xbmc.addon": {"name": "Kodi Addon System", "version": "21.0.0", "type": "xbmc.addon"},
+    "xbmc.python": {"name": "Python", "version": "3.0.1", "type": "xbmc.python"},
+    "xbmc.core": {"name": "Kodi Core", "version": "21.0.0", "type": "xbmc.core"},
+    "xbmc.gui": {"name": "Kodi GUI", "version": "5.17.0", "type": "xbmc.gui"},
+    "xbmc.json": {"name": "Kodi JSON-RPC", "version": "13.5.0", "type": "xbmc.json"},
+    "xbmc.metadata": {"name": "Kodi Metadata", "version": "2.1.0", "type": "xbmc.metadata"},
+}
+
+
 class Addon:
     """Kodi xbmcaddon.Addon shim."""
 
@@ -33,6 +43,7 @@ class Addon:
         self._id = target_id
         self._dir = addon_dir
         self._meta: AddonMetadata | None = None
+        self._builtin = _BUILTIN_ADDONS.get(target_id)
         if addon_dir and (addon_dir / "addon.xml").exists():
             try:
                 self._meta = parse_addon_xml(addon_dir)
@@ -40,7 +51,11 @@ class Addon:
             except Exception:
                 pass
 
-        self._profile = get_addon_data_dir(self._id or "addon", self._data_dir)
+        self._profile = (
+            get_addon_data_dir(self._id or "addon", self._data_dir)
+            if not self._builtin
+            else None
+        )
         self._settings = (
             load_addon_settings(self._id, self._dir, self._data_dir)
             if self._dir
@@ -53,13 +68,21 @@ class Addon:
         if key == "id":
             return self._meta.addon_id if self._meta else self._id
         if key == "name":
-            return self._meta.name if self._meta else self._id
+            if self._meta:
+                return self._meta.name
+            if self._builtin:
+                return self._builtin["name"]
+            return self._id
         if key == "version":
-            return self._meta.version if self._meta else "1.0.0"
+            if self._meta:
+                return self._meta.version
+            if self._builtin:
+                return self._builtin["version"]
+            return "21.0.0"
         if key == "path":
             return str(self._dir) if self._dir else ""
         if key == "profile":
-            return f"special://profile/"
+            return "special://profile/"
         if key == "author":
             return self._meta.provider_name if self._meta else ""
         if key == "summary":
@@ -79,6 +102,8 @@ class Addon:
         if key == "type":
             if self._meta and self._meta.addon_types:
                 return self._meta.addon_types[0]
+            if self._builtin:
+                return self._builtin["type"]
             return "xbmc.python.pluginsource"
         return ""
 
