@@ -41,6 +41,8 @@ class PluginRunResult:
 _BOOTSTRAP_SCRIPT = """
 import os
 import sys
+import threading
+import time
 
 shim_dir = os.environ["KODI_SHIM_DIR"]
 pkg_root = os.environ["KODI_PKG_ROOT"]
@@ -60,15 +62,27 @@ entry_point = sys.argv[1]
 sys.argv = sys.argv[2:]
 with open(entry_point, "rb") as fp:
     code = compile(fp.read(), entry_point, "exec")
-exec(
-    code,
-    {
-        "__name__": "__main__",
-        "__file__": entry_point,
-        "__package__": None,
-        "__cached__": None,
-    },
-)
+try:
+    exec(
+        code,
+        {
+            "__name__": "__main__",
+            "__file__": entry_point,
+            "__package__": None,
+            "__cached__": None,
+        },
+    )
+finally:
+    # Allow short-lived daemon threads (e.g. plugin thumbnail cache downloads) to finish
+    deadline = time.monotonic() + 3.5
+    main_t = threading.main_thread()
+    for t in list(threading.enumerate()):
+        if t is main_t or not t.is_alive():
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        t.join(timeout=remaining)
 """.strip()
 
 

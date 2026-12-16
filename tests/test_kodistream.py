@@ -251,12 +251,25 @@ elif action == "play_mp4":
     li = xbmcgui.ListItem(label="Protected MP4", path=f"http://127.0.0.1:{self.media_port}/protected.mp4|User-Agent={{ua}}")
     xbmcplugin.setResolvedUrl(handle, True, li)
 else:
+    from pathlib import Path
+    import threading
+    import xbmcvfs as _vfs
+
+    def _cache_thumb():
+        thumb_dir = Path(_vfs.translatePath("special://profile/thumbnails/test"))
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        (thumb_dir / "cached.jpg").write_bytes({repr(_MockMediaHandler.thumb_bytes)})
+
+    _t = threading.Thread(target=_cache_thumb, daemon=True)
+    _t.start()
+
     li1 = xbmcgui.ListItem(label="Protected MP4")
     li1.setArt({{"thumb": "http://127.0.0.1:{self.media_port}/thumb.jpg|Referer=https://hqporner.com/&User-Agent=KodiTestAgent/9.0"}})
     li1.setProperty("IsPlayable", "true")
     xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=play_mp4", li1, isFolder=False)
 
     li2 = xbmcgui.ListItem(label="Search Folder")
+    li2.setArt({{"thumb": _vfs.translatePath("special://profile/thumbnails/test/cached.jpg")}})
     xbmcplugin.addDirectoryItem(handle, "plugin://plugin.video.tester/?action=search", li2, isFolder=True)
 
     li3 = xbmcgui.ListItem(label="Choose Quality")
@@ -438,6 +451,13 @@ xbmcplugin.endOfDirectory(int(sys.argv[1]))
             thumb_proxy = browse_data["items"][0]["art"]["thumb"]
             self.assertTrue(thumb_proxy.startswith("/api/image-proxy?u="))
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{thumb_proxy}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), _MockMediaHandler.thumb_bytes)
+
+            # Verify async daemon-thread cached thumbnail in special://profile is served via /api/userdata/
+            cached_thumb = browse_data["items"][1]["art"]["thumb"]
+            self.assertTrue(cached_thumb.startswith("/api/userdata/plugin.video.tester/asset?path="))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{cached_thumb}") as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.read(), _MockMediaHandler.thumb_bytes)
 

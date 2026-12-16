@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import ConfigStore
 from .downloader import DownloadManager
-from .paths import get_data_dir
+from .paths import get_addon_data_dir, get_data_dir, get_temp_dir
 from .plugins import AddonInstallError, PluginManager
 from .repositories import RepositoryError, RepositoryManager
 from .runner import PluginExecutionError, PluginRunner
@@ -61,28 +61,57 @@ class KodiAppContext:
         self.streams = StreamRegistry()
 
 
-def _normalize_art_dict(addon_id: str, addon_path: str, art: dict | None) -> dict:
+def _resolve_safe_subpath(base_dir: Path, relative_path: str) -> Path | None:
+    if not relative_path:
+        return None
+    base = base_dir.resolve()
+    p = Path(relative_path)
+    try:
+        resolved = p.resolve() if p.is_absolute() else (base / p).resolve()
+        resolved.relative_to(base)
+    except ValueError:
+        return None
+    return resolved if resolved.is_file() and resolved.stat().st_size > 0 else None
+
+
+def _normalize_art_dict(
+    addon_id: str,
+    addon_path: str,
+    art: dict | None,
+    data_dir: Path | None = None,
+) -> dict:
     if not isinstance(art, dict):
         return {}
     out: dict[str, str] = {}
     base = Path(addon_path).resolve()
+    userdata_base = get_addon_data_dir(addon_id, data_dir).resolve()
+    temp_base = get_temp_dir(data_dir).resolve()
+
     for key, val in art.items():
         if not val:
             continue
-        sval = str(val)
+        sval = str(val).strip()
+        if sval.startswith("//"):
+            sval = "https:" + sval
         if sval.startswith(("http://", "https://")):
             out[key] = f"/api/image-proxy?u={quote(encode_target_url(sval), safe='')}"
         elif sval.startswith("data:"):
             out[key] = sval
         else:
             p = Path(sval)
-            try:
-                resolved = p.resolve() if p.is_absolute() else (base / p).resolve()
-                rel = resolved.relative_to(base)
-                if resolved.is_file():
-                    out[key] = f"/api/addons/{quote(addon_id)}/asset?path={quote(rel.as_posix())}"
-            except ValueError:
-                pass
+            for root_dir, route_prefix in (
+                (base, f"/api/addons/{quote(addon_id)}/asset?path="),
+                (userdata_base, f"/api/userdata/{quote(addon_id)}/asset?path="),
+                (temp_base, "/api/temp-asset?path="),
+            ):
+                try:
+                    resolved = p.resolve() if p.is_absolute() else (root_dir / p).resolve()
+                    rel = resolved.relative_to(root_dir)
+                    if resolved.is_file() and resolved.stat().st_size > 0:
+                        out[key] = f"{route_prefix}{quote(rel.as_posix())}"
+                        break
+                except ValueError:
+                    continue
     return out
 
 
@@ -234,6 +263,29 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 if asset:
                     self._serve_static_file(asset)
                     return
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+
+        if path.startswith("/api/userdata/") and path.endswith("/asset"):
+            parts = path.split("/")
+            if len(parts) == 5:
+                addon_id = unquote(parts[3])
+                rel = qs.get("path", [""])[0]
+                asset = _resolve_safe_subpath(
+                    get_addon_data_dir(addon_id, self.ctx.data_dir), rel
+                )
+                if asset:
+                    self._serve_static_file(asset)
+                    return
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+
+        if path == "/api/temp-asset":
+            rel = qs.get("path", [""])[0]
+            asset = _resolve_safe_subpath(get_temp_dir(self.ctx.data_dir), rel)
+            if asset:
+                self._serve_static_file(asset)
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
@@ -468,7 +520,10 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 for item in run_res.items:
                     copy_item = dict(item)
                     copy_item["art"] = _normalize_art_dict(
-                        meta.addon_id, meta.path, item.get("art")
+                        meta.addon_id,
+                        meta.path,
+                        item.get("art"),
+                        data_dir=self.ctx.data_dir,
                     )
                     items.append(copy_item)
                 self._send_json(
