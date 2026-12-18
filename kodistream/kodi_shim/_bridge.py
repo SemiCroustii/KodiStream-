@@ -22,12 +22,13 @@ class _RuntimeState:
 
         raw_inputs = os.environ.get("KODI_SHIM_INPUT_QUEUE", "[]")
         try:
-            self.input_queue: list = json.loads(raw_inputs)
-            if not isinstance(self.input_queue, list):
-                self.input_queue = []
+            initial_inputs = json.loads(raw_inputs)
+            if not isinstance(initial_inputs, list):
+                initial_inputs = []
         except Exception:
-            self.input_queue = []
+            initial_inputs = []
 
+        self.input_queue: list = []
         self.items: list[dict] = []
         self.resolved_url: dict | None = None
         self.succeeded: bool = True
@@ -36,6 +37,20 @@ class _RuntimeState:
         self.notifications: list[dict] = []
         self.logs: list[dict] = []
         self.prompt: dict | None = None
+        self._flushed = False
+        self.reset(inputs=initial_inputs)
+
+    def reset(self, *, inputs: list | None = None) -> None:
+        self.abort_requested = False
+        self.input_queue = list(inputs) if isinstance(inputs, list) else []
+        self.items = []
+        self.resolved_url = None
+        self.succeeded = True
+        self.content = ""
+        self.category = ""
+        self.notifications = []
+        self.logs = []
+        self.prompt = None
         self._flushed = False
 
     def pop_input(self) -> tuple[bool, object]:
@@ -51,10 +66,8 @@ class _RuntimeState:
     def log(self, level: str, message: str) -> None:
         self.logs.append({"level": level, "message": str(message)})
 
-    def flush(self) -> None:
-        if not self.output_file:
-            return
-        payload = {
+    def to_dict(self) -> dict:
+        return {
             "addon_id": self.addon_id,
             "succeeded": self.succeeded,
             "content": self.content,
@@ -65,8 +78,12 @@ class _RuntimeState:
             "logs": self.logs,
             "prompt": self.prompt,
         }
+
+    def flush(self) -> None:
+        if not self.output_file:
+            return
         Path(self.output_file).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         self._flushed = True

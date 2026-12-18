@@ -8,7 +8,10 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
+import time
 import urllib.error
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,6 +51,7 @@ class KodiAppContext:
             config_store=self.config,
             data_dir=self.data_dir,
         )
+        self.plugins.on_change = self.runner.invalidate_worker
         self.downloads = DownloadManager(
             data_dir=self.data_dir,
             config_store=self.config,
@@ -59,6 +63,22 @@ class KodiAppContext:
             config_store=self.config,
         )
         self.streams = StreamRegistry()
+        self._img_cache: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+        self._img_cache_lock = threading.Lock()
+        self._http_session = self._build_http_session()
+
+    @staticmethod
+    def _build_http_session():
+        try:
+            import requests
+
+            session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            return session
+        except Exception:
+            return None
 
 
 def _resolve_safe_subpath(base_dir: Path, relative_path: str) -> Path | None:
@@ -79,39 +99,71 @@ def _normalize_art_dict(
     addon_path: str,
     art: dict | None,
     data_dir: Path | None = None,
+    *,
+    _roots: tuple[Path, Path, Path] | None = None,
+    _cache: dict[str, str | None] | None = None,
 ) -> dict:
     if not isinstance(art, dict):
         return {}
     out: dict[str, str] = {}
-    base = Path(addon_path).resolve()
-    userdata_base = get_addon_data_dir(addon_id, data_dir).resolve()
-    temp_base = get_temp_dir(data_dir).resolve()
+    if _roots is not None:
+        base, userdata_base, temp_base = _roots
+    else:
+        base = Path(addon_path).resolve()
+        userdata_base = get_addon_data_dir(addon_id, data_dir).resolve()
+        temp_base = get_temp_dir(data_dir).resolve()
+
+    base_str = str(base)
+    userdata_str = str(userdata_base)
+    temp_str = str(temp_base)
+    addon_prefix = f"/api/addons/{quote(addon_id)}/asset?path="
+    userdata_prefix = f"/api/userdata/{quote(addon_id)}/asset?path="
 
     for key, val in art.items():
         if not val:
             continue
         sval = str(val).strip()
+        if _cache is not None and sval in _cache:
+            cached_val = _cache[sval]
+            if cached_val:
+                out[key] = cached_val
+            continue
+
+        normalized: str | None = None
         if sval.startswith("//"):
-            sval = "https:" + sval
-        if sval.startswith(("http://", "https://")):
-            out[key] = f"/api/image-proxy?u={quote(encode_target_url(sval), safe='')}"
+            sval_http = "https:" + sval
+            normalized = f"/api/image-proxy?u={quote(encode_target_url(sval_http), safe='')}"
+        elif sval.startswith(("http://", "https://")):
+            normalized = f"/api/image-proxy?u={quote(encode_target_url(sval), safe='')}"
         elif sval.startswith("data:"):
-            out[key] = sval
+            normalized = sval
         else:
-            p = Path(sval)
-            for root_dir, route_prefix in (
-                (base, f"/api/addons/{quote(addon_id)}/asset?path="),
-                (userdata_base, f"/api/userdata/{quote(addon_id)}/asset?path="),
-                (temp_base, "/api/temp-asset?path="),
-            ):
-                try:
-                    resolved = p.resolve() if p.is_absolute() else (root_dir / p).resolve()
-                    rel = resolved.relative_to(root_dir)
-                    if resolved.is_file() and resolved.stat().st_size > 0:
-                        out[key] = f"{route_prefix}{quote(rel.as_posix())}"
+            is_abs = os.path.isabs(sval)
+            cand_addon = os.path.normpath(sval if is_abs else os.path.join(base_str, sval))
+            try:
+                rel_addon = Path(cand_addon).relative_to(base)
+                if os.path.isfile(cand_addon) and os.path.getsize(cand_addon) > 0:
+                    normalized = f"{addon_prefix}{quote(rel_addon.as_posix())}"
+            except ValueError:
+                pass
+
+            if normalized is None and is_abs:
+                for root_path, root_str, route_prefix in (
+                    (userdata_base, userdata_str, userdata_prefix),
+                    (temp_base, temp_str, "/api/temp-asset?path="),
+                ):
+                    cand = os.path.normpath(sval)
+                    try:
+                        rel = Path(cand).relative_to(root_path)
+                        normalized = f"{route_prefix}{quote(rel.as_posix())}"
                         break
-                except ValueError:
-                    continue
+                    except ValueError:
+                        continue
+
+        if _cache is not None:
+            _cache[sval] = normalized
+        if normalized:
+            out[key] = normalized
     return out
 
 
@@ -136,6 +188,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler for Web UI static files, REST API, and video stream proxy."""
 
     server_version = "KodiStream/0.1"
+    protocol_version = "HTTP/1.1"
 
     @property
     def ctx(self) -> KodiAppContext:
@@ -183,7 +236,12 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return False
 
-    def _serve_static_file(self, path: Path, content_type: str | None = None) -> None:
+    def _serve_static_file(
+        self,
+        path: Path,
+        content_type: str | None = None,
+        cache_seconds: int = 0,
+    ) -> None:
         if not path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
             return
@@ -192,6 +250,8 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if cache_seconds > 0:
+            self.send_header("Cache-Control", f"public, max-age={cache_seconds}")
         self.end_headers()
         self._safe_write(data)
 
@@ -271,11 +331,18 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             if len(parts) == 5:
                 addon_id = unquote(parts[3])
                 rel = qs.get("path", [""])[0]
-                asset = _resolve_safe_subpath(
-                    get_addon_data_dir(addon_id, self.ctx.data_dir), rel
-                )
+                base_dir = get_addon_data_dir(addon_id, self.ctx.data_dir)
+                asset = _resolve_safe_subpath(base_dir, rel)
+                if not asset:
+                    # Wait briefly if a background plugin thumbnail thread is still writing it
+                    deadline = time.monotonic() + 3.5
+                    while time.monotonic() < deadline:
+                        asset = _resolve_safe_subpath(base_dir, rel)
+                        if asset:
+                            break
+                        time.sleep(0.05)
                 if asset:
-                    self._serve_static_file(asset)
+                    self._serve_static_file(asset, cache_seconds=3600)
                     return
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -398,6 +465,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Missing 'url' in request body.")
                     return
                 installed = self.ctx.repos.install_from_zip_url(zip_url)
+                self.ctx.runner.invalidate_worker(None)
                 self._send_json({"installed": installed})
                 return
 
@@ -427,6 +495,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 result = self.ctx.repos.install_from_repository(
                     addon_id, repo_id=body.get("repo_id") or None
                 )
+                self.ctx.runner.invalidate_worker(None)
                 self._send_json(result)
                 return
 
@@ -450,6 +519,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/updates/apply":
                 body = self._read_json_body()
                 status = self.ctx.repos.apply_updates(addon_id=body.get("addon_id") or None)
+                self.ctx.runner.invalidate_worker(None)
                 self._send_json(status)
                 return
 
@@ -469,6 +539,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                         return
                     filename = self.headers.get("X-Filename", "addon.zip")
                     installed = self.ctx.plugins.install_zip_bytes(raw_zip, filename=filename)
+                self.ctx.runner.invalidate_worker(None)
                 self._send_json(
                     {
                         "installed": [
@@ -486,6 +557,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Missing 'path' in request body.")
                     return
                 installed = self.ctx.plugins.install_folder(Path(folder_path))
+                self.ctx.runner.invalidate_worker(None)
                 self._send_json(
                     {
                         "installed": [
@@ -504,6 +576,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     updated = self.ctx.plugins.update_settings(
                         addon_id, body.get("values") or {}
                     )
+                    self.ctx.runner.invalidate_worker(addon_id)
                     self._send_json(updated)
                     return
 
@@ -516,6 +589,12 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     return
                 run_res = self.ctx.runner.run(plugin_url, inputs=inputs)
                 meta = self.ctx.plugins.get_addon(run_res.addon_id)
+                art_roots = (
+                    Path(meta.path).resolve(),
+                    get_addon_data_dir(meta.addon_id, self.ctx.data_dir).resolve(),
+                    get_temp_dir(self.ctx.data_dir).resolve(),
+                )
+                art_cache: dict[str, str | None] = {}
                 items = []
                 for item in run_res.items:
                     copy_item = dict(item)
@@ -524,6 +603,8 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                         meta.path,
                         item.get("art"),
                         data_dir=self.ctx.data_dir,
+                        _roots=art_roots,
+                        _cache=art_cache,
                     )
                     items.append(copy_item)
                 self._send_json(
@@ -680,6 +761,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             addon_id = unquote(path[len("/api/addons/") :])
             try:
                 self.ctx.plugins.remove_addon(addon_id)
+                self.ctx.runner.invalidate_worker(addon_id)
                 self._send_json({"removed": addon_id})
             except FileNotFoundError as exc:
                 self._send_error_json(str(exc), 404)
@@ -709,20 +791,57 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
     def _handle_image_proxy(self, encoded_url: str) -> None:
         try:
             raw_url = decode_target_url(encoded_url)
+            with self.ctx._img_cache_lock:
+                cached = self.ctx._img_cache.get(raw_url)
+                if cached is not None:
+                    self.ctx._img_cache.move_to_end(raw_url)
+            if cached is not None:
+                ctype, data = cached
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self._safe_write(data)
+                return
+
             parsed = parse_kodi_stream_url(raw_url)
             if not parsed.url.startswith(("http://", "https://")):
                 self.send_error(HTTPStatus.BAD_REQUEST, "Invalid image URL")
                 return
             verify_ssl = self.ctx.config.get().verify_ssl
-            resp = open_upstream_stream(
-                parsed.url,
-                parsed.headers,
-                verify_ssl=verify_ssl,
-                timeout=12,
-            )
-            with resp:
-                ctype = resp.headers.get("Content-Type", "image/jpeg")
-                data = resp.read(10 * 1024 * 1024)
+            if self.ctx._http_session is not None:
+                hdrs = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KodiStream/0.1",
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                }
+                hdrs.update(parsed.headers)
+                r = self.ctx._http_session.get(
+                    parsed.url, headers=hdrs, verify=verify_ssl, timeout=15
+                )
+                if r.status_code >= 400:
+                    self.send_error(r.status_code)
+                    return
+                ctype = r.headers.get("Content-Type", "image/jpeg")
+                data = r.content[: 10 * 1024 * 1024]
+            else:
+                resp = open_upstream_stream(
+                    parsed.url,
+                    parsed.headers,
+                    verify_ssl=verify_ssl,
+                    timeout=15,
+                )
+                with resp:
+                    ctype = resp.headers.get("Content-Type", "image/jpeg")
+                    data = resp.read(10 * 1024 * 1024)
+
+            if len(data) <= 2 * 1024 * 1024:
+                with self.ctx._img_cache_lock:
+                    self.ctx._img_cache[raw_url] = (ctype, data)
+                    self.ctx._img_cache.move_to_end(raw_url)
+                    while len(self.ctx._img_cache) > 300:
+                        self.ctx._img_cache.popitem(last=False)
+
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -730,8 +849,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self._safe_write(data)
         except urllib.error.HTTPError as exc:
-            self.send_response(exc.code)
-            self.end_headers()
+            self.send_error(exc.code)
         except Exception:
             self.send_error(HTTPStatus.BAD_GATEWAY, "Failed to fetch image")
 
@@ -797,10 +915,16 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
 
             self.send_response(status)
             self.send_header("Content-Type", ctype)
+            has_length = False
             for hdr_name in ("Content-Length", "Content-Range", "Accept-Ranges"):
                 val = resp.headers.get(hdr_name)
                 if val:
+                    if hdr_name == "Content-Length":
+                        has_length = True
                     self.send_header(hdr_name, val)
+            if not has_length:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             if not resp.headers.get("Accept-Ranges"):
                 self.send_header("Accept-Ranges", "bytes")
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -844,8 +968,10 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
         )
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "video/mp4")
+        self.send_header("Connection", "close")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
@@ -881,6 +1007,7 @@ class KodiHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         self.app_ctx.repos.stop_scheduler()
+        self.app_ctx.runner.shutdown_workers()
         super().server_close()
 
 

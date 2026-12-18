@@ -147,6 +147,7 @@ class _MockMediaHandler(BaseHTTPRequestHandler):
 class KodiStreamTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name) / "appdata"
         self.dl_dir = Path(self._tmp.name) / "downloads"
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +161,6 @@ class KodiStreamTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.media_server.shutdown()
         self.media_server.server_close()
-        self._tmp.cleanup()
 
     def _create_test_plugin_and_module(self) -> tuple[Path, Path]:
         # Create a script.module helper zip
@@ -319,6 +319,7 @@ else:
         self.assertEqual(addons_after["plugin.video.tester"]["missing_dependencies"], [])
 
         runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        self.addCleanup(runner.shutdown_workers)
         root = runner.run("plugin://plugin.video.tester/")
         self.assertEqual(len(root.items), 4)
         self.assertEqual(root.items[0]["label"], "Protected MP4")
@@ -396,6 +397,7 @@ xbmcplugin.endOfDirectory(int(sys.argv[1]))
         pm = PluginManager(self.data_dir)
         pm.install_folder(plug_dir)
         runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        self.addCleanup(runner.shutdown_workers)
         res = runner.run("plugin://plugin.video.compat/")
         self.assertEqual(len(res.items), 1)
         self.assertEqual(res.items[0]["label"], "ok!-21")
@@ -408,6 +410,7 @@ xbmcplugin.endOfDirectory(int(sys.argv[1]))
         pm = PluginManager(self.data_dir)
         pm.install_folder(sample_dir)
         runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        self.addCleanup(runner.shutdown_workers)
         root = runner.run("plugin://plugin.video.sample/")
         self.assertEqual(len(root.items), 3)
         self.assertEqual(root.items[0]["label"], "Open Movies")
@@ -516,6 +519,7 @@ xbmcplugin.endOfDirectory(int(sys.argv[1]))
         pm.install_zip(plug_zip)
 
         dm = DownloadManager(data_dir=self.data_dir)
+        self.addCleanup(dm.runner.shutdown_workers)
         dm.config.update(download_dir=str(self.dl_dir))
 
         # 1. Direct MP4 resolved from plugin:// with custom User-Agent

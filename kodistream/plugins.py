@@ -25,9 +25,10 @@ class AddonInstallError(Exception):
 class PluginManager:
     """Manage installed Kodi video plugins and script modules."""
 
-    def __init__(self, data_dir: Path | None = None) -> None:
+    def __init__(self, data_dir: Path | None = None, on_change=None) -> None:
         self.data_dir = data_dir or get_data_dir()
         self.addons_dir = get_addons_dir(self.data_dir)
+        self.on_change = on_change
 
     def list_addons(self, include_modules: bool = True) -> list[dict]:
         """Return metadata dictionaries for all installed addons."""
@@ -140,6 +141,8 @@ class PluginManager:
 
     def remove_addon(self, addon_id: str) -> bool:
         """Uninstall an addon from the addons directory."""
+        if self.on_change:
+            self.on_change(addon_id)
         meta = self.get_addon(addon_id)
         shutil.rmtree(meta.path)
         return True
@@ -161,6 +164,8 @@ class PluginManager:
         for k, v in values.items():
             current[str(k)] = str(v)
         save_addon_settings(meta.addon_id, current, self.data_dir)
+        if self.on_change:
+            self.on_change(meta.addon_id)
         return self.get_settings(addon_id)
 
     def resolve_addon_asset(self, addon_id: str, relative_path: str) -> Path | None:
@@ -188,6 +193,8 @@ class PluginManager:
 
     def _install_extracted_dir(self, src_dir: Path) -> AddonMetadata:
         meta = parse_addon_xml(src_dir)
+        if self.on_change:
+            self.on_change(None)
         dest_dir = self.addons_dir / meta.addon_id
         if dest_dir.exists():
             shutil.rmtree(dest_dir)

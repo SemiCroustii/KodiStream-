@@ -7,6 +7,7 @@ import json
 import pickle
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import xbmcvfs
@@ -23,8 +24,11 @@ class StorageServer:
         self.db_path = temp_dir / f"storageserver_{self.table_name}.db"
         self._init_db()
 
+    def _connect(self):
+        return closing(sqlite3.connect(self.db_path))
+
     def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn, conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS cache ("
                 "key TEXT PRIMARY KEY, value BLOB, expires REAL)"
@@ -32,7 +36,7 @@ class StorageServer:
 
     def get(self, name: str) -> str:
         now = time.time()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn, conn:
             row = conn.execute(
                 "SELECT value, expires FROM cache WHERE key = ?", (str(name),)
             ).fetchone()
@@ -50,14 +54,14 @@ class StorageServer:
     def set(self, name: str, data) -> None:
         expires = time.time() + self.timeout_seconds if self.timeout_seconds > 0 else 0.0
         blob = pickle.dumps(data)
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn, conn:
             conn.execute(
                 "INSERT OR REPLACE INTO cache (key, value, expires) VALUES (?, ?, ?)",
                 (str(name), blob, expires),
             )
 
     def delete(self, name: str) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn, conn:
             if name.endswith("%"):
                 conn.execute("DELETE FROM cache WHERE key LIKE ?", (str(name),))
             else:
@@ -67,7 +71,7 @@ class StorageServer:
         key_raw = f"{funct.__module__}.{funct.__name__}:{repr(args)}"
         key = hashlib.md5(key_raw.encode("utf-8", errors="replace")).hexdigest()
         now = time.time()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT value, expires FROM cache WHERE key = ?", (key,)
             ).fetchone()
