@@ -6,8 +6,11 @@ import atexit
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +20,11 @@ from .config import ConfigStore
 from .paths import get_addon_data_dir, get_data_dir
 from .plugins import PluginManager
 from .stream_url import ParsedStreamUrl, parse_kodi_stream_url
+
+
+# Same condition as HAS_FORK in _WORKER_SCRIPT
+_HAS_FORK = hasattr(os, "fork") and sys.platform != "darwin"
+_PROGRESS_ID = re.compile(r"[A-Za-z0-9]{8,64}")
 
 
 class PluginExecutionError(Exception):
@@ -75,9 +83,11 @@ with open(entry_point, "rb") as fp:
 source_text = source_bytes.decode("utf-8", errors="replace")
 compiled_code = compile(source_bytes, entry_point, "exec")
 
-HAS_FORK = hasattr(os, "fork")
+# macOS system libraries can crash in a forked child, e.g. when urllib reads the proxy
+# settings, so macOS runs requests in-process like Windows.
+HAS_FORK = hasattr(os, "fork") and sys.platform != "darwin"
 
-# On POSIX (Linux/macOS/Docker), pre-import leading top-level imports once in the parent
+# With fork (Linux/Docker), pre-import leading top-level imports once in the parent
 # so each forked request runs with warm sys.modules and zero shared-state side effects.
 if HAS_FORK:
     try:
@@ -113,7 +123,7 @@ ipc_in = sys.stdin
 
 
 def _execute_in_current_process(req):
-    STATE.reset(inputs=req.get("inputs") or [])
+    STATE.reset(inputs=req.get("inputs") or [], progress_dir=req.get("progress_dir") or "")
     sys.argv = [req["base_url"], req["handle"], req["query_str"]]
     os.chdir(addon_dir)
 
@@ -327,6 +337,7 @@ class _AddonWorker:
         query_str: str,
         inputs: list,
         timeout: int,
+        progress_dir: str = "",
     ) -> dict:
         with self._lock:
             if not self.is_alive():
@@ -341,6 +352,7 @@ class _AddonWorker:
                     "handle": handle,
                     "query_str": query_str,
                     "inputs": inputs,
+                    "progress_dir": progress_dir,
                 },
                 ensure_ascii=False,
             )
@@ -409,6 +421,8 @@ class PluginRunner:
         self.pkg_root = Path(__file__).resolve().parent.parent
         self._workers: dict[str, _AddonWorker] = {}
         self._pool_lock = threading.Lock()
+        self._progress_root = Path(tempfile.mkdtemp(prefix="kodistream_progress_"))
+        atexit.register(shutil.rmtree, self._progress_root, ignore_errors=True)
         atexit.register(self.shutdown_workers)
 
     def _addon_fingerprint(self, addon_id: str, addon_path: str) -> tuple[float, float]:
@@ -477,14 +491,61 @@ class PluginRunner:
     def shutdown_workers(self) -> None:
         self.invalidate_worker(None)
 
+    def _progress_dir(self, progress_id: str) -> Path | None:
+        """Folder shared with the plugin for one request. The ID comes from the client."""
+        if not _PROGRESS_ID.fullmatch(progress_id or ""):
+            return None
+        return self._progress_root / progress_id
+
+    def get_progress(self, progress_id: str) -> dict:
+        """Return the progress dialog a running request is showing."""
+        folder = self._progress_dir(progress_id)
+        if folder:
+            try:
+                return json.loads((folder / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return {"active": False}
+
+    def cancel_progress(self, progress_id: str) -> bool:
+        """Report the progress dialog of a running request as canceled to its plugin."""
+        folder = self._progress_dir(progress_id)
+        if not folder or not folder.is_dir():
+            return False
+        try:
+            (folder / "cancel").touch()
+        except OSError:
+            return False
+        return True
+
     def run(
         self,
         plugin_url: str,
         *,
         inputs: list | None = None,
         timeout: int | None = None,
+        progress_id: str = "",
     ) -> PluginRunResult:
         """Execute a plugin:// URL and return its directory items or resolved stream."""
+        progress_dir = self._progress_dir(progress_id)
+        if progress_dir is None:
+            return self._run(plugin_url, inputs=inputs, timeout=timeout)
+        progress_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            return self._run(
+                plugin_url, inputs=inputs, timeout=timeout, progress_dir=str(progress_dir)
+            )
+        finally:
+            shutil.rmtree(progress_dir, ignore_errors=True)
+
+    def _run(
+        self,
+        plugin_url: str,
+        *,
+        inputs: list | None = None,
+        timeout: int | None = None,
+        progress_dir: str = "",
+    ) -> PluginRunResult:
         parsed = urlparse(plugin_url)
         if parsed.scheme != "plugin" or not parsed.netloc:
             raise PluginExecutionError(f"Invalid Kodi plugin URL: {plugin_url}")
@@ -511,7 +572,7 @@ class PluginRunner:
                 entry_point=meta.entry_point,
                 module_paths=module_paths,
             )
-            was_warm_reused = worker.invocations > 0 and not hasattr(os, "fork")
+            was_warm_reused = worker.invocations > 0 and not _HAS_FORK
             try:
                 resp = worker.execute(
                     base_url=base_url,
@@ -519,8 +580,9 @@ class PluginRunner:
                     query_str=query_str,
                     inputs=inputs or [],
                     timeout=exec_timeout,
+                    progress_dir=progress_dir,
                 )
-                # On Windows (no os.fork), if an already-warm in-process worker fails due to
+                # Without fork (Windows, macOS), if an already-warm in-process worker fails due to
                 # module-level state (e.g. duplicate decorator registration), retry cleanly once.
                 if was_warm_reused and int(resp.get("exit_code", 0)) != 0 and attempt == 0:
                     self.invalidate_worker(meta.addon_id)

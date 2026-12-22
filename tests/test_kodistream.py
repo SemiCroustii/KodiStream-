@@ -346,6 +346,80 @@ else:
         self.assertEqual(mp4_res["headers"]["User-Agent"], "KodiTestAgent/9.0")
         self.assertTrue((self.data_dir / "userdata" / "addon_data" / "plugin.video.tester" / "last.txt").exists())
 
+    def test_progress_dialog_cancel_and_art_of_other_addon(self) -> None:
+        for addon_id, code in (
+            (
+                "plugin.video.slow",
+                """import sys, time
+import xbmcaddon, xbmcgui, xbmcplugin
+dlg = xbmcgui.DialogProgress()
+dlg.create('Searching', 'start')
+for i in range(100):
+    if dlg.iscanceled():
+        break
+    dlg.update(i, 'Site {}'.format(i))
+    time.sleep(0.1)
+dlg.close()
+other = xbmcaddon.Addon('plugin.video.other').getAddonInfo('path')
+item = xbmcgui.ListItem('stopped at {}'.format(i))
+item.setArt({'thumb': other + '/pic one.png', 'fanart': other + '/default.py', 'poster': '/etc/passwd.png'})
+xbmcplugin.addDirectoryItem(1, 'https://example.com/v.mp4', item)
+""",
+            ),
+            ("plugin.video.other", "pass\n"),
+        ):
+            folder = Path(self._tmp.name) / "src_progress" / addon_id
+            folder.mkdir(parents=True)
+            (folder / "addon.xml").write_text(
+                f'<addon id="{addon_id}" name="{addon_id}" version="1.0.0" provider-name="Test">'
+                '<extension point="xbmc.python.pluginsource" library="default.py"/></addon>',
+                encoding="utf-8",
+            )
+            (folder / "default.py").write_text(code, encoding="utf-8")
+            (folder / "pic one.png").write_bytes(b"image-bytes")
+
+        server = create_server("127.0.0.1", 0, data_dir=self.data_dir)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.app_ctx.runner.shutdown_workers)
+        self.addCleanup(server.shutdown)
+        server.app_ctx.plugins.install_folder(Path(self._tmp.name) / "src_progress")
+
+        def call(path: str, body: dict | None = None) -> dict:
+            data = None if body is None else json.dumps(body).encode()
+            with urllib.request.urlopen(urllib.request.Request(base + path, data=data), timeout=30) as resp:
+                return json.loads(resp.read())
+
+        results: list[dict] = []
+        browse = threading.Thread(
+            target=lambda: results.append(
+                call("/api/browse", {"url": "plugin://plugin.video.slow/", "progress_id": "abcdef123456"})
+            )
+        )
+        browse.start()
+        deadline = time.monotonic() + 15
+        progress: dict = {}
+        while time.monotonic() < deadline and not progress.get("percent"):
+            progress = call("/api/progress/abcdef123456")
+            time.sleep(0.05)
+        self.assertTrue(progress["active"])
+        self.assertEqual(progress["heading"], "Searching")
+        self.assertTrue(progress["message"].startswith("Site "))
+        self.assertTrue(call("/api/progress/abcdef123456/cancel", {})["canceled"])
+        browse.join(timeout=15)
+
+        item = results[0]["items"][0]
+        self.assertNotEqual(item["label"], "stopped at 99")
+        self.assertEqual(list(item["art"]), ["thumb"])
+        with urllib.request.urlopen(base + item["art"]["thumb"]) as resp:
+            self.assertEqual(resp.read(), b"image-bytes")
+
+        # Finished and malformed requests have no progress left behind
+        self.assertEqual(call("/api/progress/abcdef123456"), {"active": False})
+        self.assertFalse(call("/api/progress/abcdef123456/cancel", {})["canceled"])
+        self.assertEqual(call("/api/progress/..%2F..%2Fabcdefgh"), {"active": False})
+
     def test_kodi_builtin_addons_window_and_fallbacks(self) -> None:
         plug_dir = Path(self._tmp.name) / "src_compat" / "plugin.video.compat"
         plug_dir.mkdir(parents=True)

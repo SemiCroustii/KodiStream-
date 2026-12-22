@@ -73,6 +73,8 @@
         <div id="browse-loading" class="loading-bar hidden">
           <span class="spinner"></span>
           <span id="browse-loading-text">Loading plugin…</span>
+          <progress id="browse-progress" class="hidden" max="100" value="0" aria-labelledby="browse-loading-text"></progress>
+          <button id="btn-browse-cancel" class="btn btn-ghost btn-sm hidden">Cancel</button>
         </div>
 
         <div id="browse-content" class="browse-grid">

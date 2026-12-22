@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import time
 from pathlib import Path
 
 
@@ -40,7 +41,10 @@ class _RuntimeState:
         self._flushed = False
         self.reset(inputs=initial_inputs)
 
-    def reset(self, *, inputs: list | None = None) -> None:
+    def reset(self, *, inputs: list | None = None, progress_dir: str = "") -> None:
+        self.progress_dir = progress_dir
+        self._progress_written = 0.0
+        self._progress_pending: dict | None = None
         self.abort_requested = False
         self.input_queue = list(inputs) if isinstance(inputs, list) else []
         self.items = []
@@ -62,6 +66,30 @@ class _RuntimeState:
         self.prompt = prompt_data
         self.flush()
         raise PromptRequiredExit(0)
+
+    def write_progress(self, data: dict, *, force: bool = False) -> None:
+        """Publish the progress dialog to the Web UI, which polls it while the plugin runs."""
+        now = time.monotonic()
+        if not self.progress_dir:
+            return
+        if not force and now - self._progress_written < 0.2:
+            self._progress_pending = data
+            return
+        self._progress_pending = None
+        self._progress_written = now
+        target = Path(self.progress_dir) / "state.json"
+        partial = target.with_suffix(".tmp")
+        try:
+            partial.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(partial, target)
+        except OSError:
+            pass  # Request already finished, or file being read (Windows)
+
+    def progress_canceled(self) -> bool:
+        # Plugins poll this while waiting: publish the last update if it came too soon after another
+        if self._progress_pending is not None:
+            self.write_progress(self._progress_pending)
+        return bool(self.progress_dir) and os.path.exists(os.path.join(self.progress_dir, "cancel"))
 
     def log(self, level: str, message: str) -> None:
         self.logs.append({"level": level, "message": str(message)})

@@ -345,21 +345,60 @@ class Dialog:
 
 
 class DialogProgress:
+    """Kodi xbmcgui.DialogProgress shim shown as a progress bar in the Web UI."""
+
+    def __init__(self) -> None:
+        self._heading = ""
+        self._message = ""
+        self._percent = 0
+
+    def _publish(self, active: bool, force: bool = False) -> None:
+        STATE.write_progress(
+            {
+                "active": active,
+                "heading": self._heading,
+                "message": self._message,
+                "percent": self._percent,
+            },
+            force=force,
+        )
+
+    def create(self, heading: str, message: str = "") -> None:
+        self._heading = str(heading)
+        self._message = str(message)
+        self._percent = 0
+        self._publish(True, force=True)
+
+    def update(self, percent: int, message: str = "") -> None:
+        self._percent = max(0, min(100, int(percent)))
+        if message:
+            self._message = str(message)
+        self._publish(True)
+
+    def close(self) -> None:
+        self._publish(False, force=True)
+
+    def iscanceled(self) -> bool:
+        return STATE.progress_canceled()
+
+
+class DialogProgressBG:
+    """Kodi xbmcgui.DialogProgressBG stub: background progress is not shown."""
+
     def create(self, heading: str, message: str = "") -> None:
         pass
 
-    def update(self, percent: int, message: str = "") -> None:
+    def update(self, percent: int = 0, heading: str = "", message: str = "") -> None:
         pass
 
     def close(self) -> None:
         pass
 
+    def isFinished(self) -> bool:
+        return True
+
     def iscanceled(self) -> bool:
         return False
-
-
-class DialogProgressBG(DialogProgress):
-    pass
 
 
 class _ControlStub:

@@ -60,6 +60,46 @@
     $("#browse-content").classList.toggle("is-loading", active);
   }
 
+  // Shows the progress dialog of the plugin while it runs. Returns a function that stops it.
+  function watchBrowseProgress(progressId) {
+    const url = `/api/progress/${progressId}`;
+    const bar = $("#browse-progress");
+    const cancelBtn = $("#btn-browse-cancel");
+    let stopped = false;
+    let timer = null;
+
+    const show = (visible) => {
+      bar.classList.toggle("hidden", !visible);
+      cancelBtn.classList.toggle("hidden", !visible);
+    };
+    const poll = async () => {
+      const data = await api(url).catch(() => null);
+      if (stopped) return;
+      if (data) {
+        show(Boolean(data.active));
+        if (data.active) {
+          bar.value = data.percent;
+          const text = [data.heading, data.message].filter(Boolean).join(" • ").replaceAll("[CR]", " • ");
+          $("#browse-loading-text").textContent = cleanKodiText(text);
+        }
+      }
+      timer = setTimeout(poll, 500);
+    };
+
+    cancelBtn.disabled = false;
+    cancelBtn.onclick = () => {
+      cancelBtn.disabled = true;
+      api(`${url}/cancel`, { method: "POST" }).catch((err) => toast(err.message, "error"));
+    };
+    timer = setTimeout(poll, 500);
+
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      show(false);
+    };
+  }
+
   function setGlobalLoading(active, message = "Working…") {
     $("#global-loading-text").textContent = message;
     $("#global-loading").classList.toggle("hidden", !active);
@@ -247,11 +287,14 @@
 
   async function browseUrl(pluginUrl, label, inputs = [], pushHistory = true, syncHash = true) {
     setBrowseLoading(true, `Loading ${cleanKodiText(label || "directory")}…`);
+    // crypto.randomUUID is missing when the UI is opened over plain HTTP from another device
+    const progressId = Array.from({ length: 3 }, () => Math.random().toString(36).slice(2, 10).padEnd(8, "0")).join("");
+    const stopProgress = watchBrowseProgress(progressId);
     try {
       const data = await api("/api/browse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: pluginUrl, inputs }),
+        body: JSON.stringify({ url: pluginUrl, inputs, progress_id: progressId }),
       });
 
       if (data.prompt) {
@@ -277,6 +320,7 @@
     } catch (err) {
       toast(err.message, "error");
     } finally {
+      stopProgress();
       setBrowseLoading(false);
     }
   }
