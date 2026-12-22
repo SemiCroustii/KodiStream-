@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import ConfigStore
 from .downloader import DownloadManager
-from .paths import get_addon_data_dir, get_data_dir, get_temp_dir
+from .paths import get_addon_data_dir, get_addons_dir, get_data_dir, get_temp_dir, get_userdata_dir
 from .plugins import AddonInstallError, PluginManager
 from .repositories import RepositoryError, RepositoryManager
 from .runner import PluginExecutionError, PluginRunner
@@ -37,6 +37,7 @@ from .streaming import (
 from .stream_url import parse_kodi_stream_url
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 
 class KodiAppContext:
@@ -92,6 +93,24 @@ def _resolve_safe_subpath(base_dir: Path, relative_path: str) -> Path | None:
     except ValueError:
         return None
     return resolved if resolved.is_file() and resolved.stat().st_size > 0 else None
+
+
+def _other_addon_art_url(path: str, data_dir: Path | None) -> str | None:
+    """URL of an image inside another addon, which a plugin may list items of."""
+    cand = Path(os.path.normpath(path))
+    if cand.suffix.lower() not in _IMAGE_SUFFIXES:
+        return None
+    for root, route in (
+        (get_addons_dir(data_dir), "/api/addons/"),
+        (get_userdata_dir(data_dir) / "addon_data", "/api/userdata/"),
+    ):
+        try:
+            parts = cand.relative_to(root.resolve()).parts
+        except ValueError:
+            continue
+        if len(parts) >= 2:
+            return f"{route}{quote(parts[0])}/asset?path={quote('/'.join(parts[1:]))}"
+    return None
 
 
 def _normalize_art_dict(
@@ -159,6 +178,9 @@ def _normalize_art_dict(
                         break
                     except ValueError:
                         continue
+
+            if normalized is None and is_abs:
+                normalized = _other_addon_art_url(sval, data_dir)
 
         if _cache is not None:
             _cache[sval] = normalized
@@ -365,6 +387,10 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 except FileNotFoundError as exc:
                     self._send_error_json(str(exc), 404)
                 return
+
+        if path.startswith("/api/progress/"):
+            self._send_json(self.ctx.runner.get_progress(path[len("/api/progress/") :]))
+            return
 
         if path == "/api/downloads":
             self._send_json({"downloads": self.ctx.downloads.list_tasks()})
@@ -580,6 +606,11 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(updated)
                     return
 
+            if path.startswith("/api/progress/") and path.endswith("/cancel"):
+                progress_id = path[len("/api/progress/") : -len("/cancel")]
+                self._send_json({"canceled": self.ctx.runner.cancel_progress(progress_id)})
+                return
+
             if path == "/api/browse":
                 body = self._read_json_body()
                 plugin_url = (body.get("url") or "").strip()
@@ -587,7 +618,11 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 if not plugin_url.startswith("plugin://"):
                     self._send_error_json("URL must start with 'plugin://'")
                     return
-                run_res = self.ctx.runner.run(plugin_url, inputs=inputs)
+                run_res = self.ctx.runner.run(
+                    plugin_url,
+                    inputs=inputs,
+                    progress_id=str(body.get("progress_id") or ""),
+                )
                 meta = self.ctx.plugins.get_addon(run_res.addon_id)
                 art_roots = (
                     Path(meta.path).resolve(),

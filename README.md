@@ -6,7 +6,7 @@ A multiplatform (Windows, macOS, Linux) application that installs and runs **Kod
 
 - **Multiplatform**: Works on Windows, macOS, and Linux with Python 3.10+ (zero mandatory third-party dependencies for the core runner, Web UI, proxy, and downloader).
 - **Kodi Python API Shim** (`kodistream/kodi_shim/`): Implements `xbmc`, `xbmcgui`, `xbmcplugin`, `xbmcaddon`, `xbmcvfs`, and `kodi_six` inside isolated subprocesses.
-  - Supports `addon.xml`, `resources/settings.xml` (legacy and Matrix/Nexus formats), `strings.po` / `strings.xml`, `special://` paths, `InfoTagVideo`, `xbmc.Keyboard`, `Dialog.input`, and `Dialog.select` interactive prompts.
+  - Supports `addon.xml`, `resources/settings.xml` (legacy and Matrix/Nexus formats), `strings.po` / `strings.xml`, `special://` paths, `InfoTagVideo`, `xbmc.Keyboard`, `Dialog.input`, and `Dialog.select` interactive prompts, plus `DialogProgress` as a cancelable progress bar while browsing.
 - **Install & Update Kodi Addons**: Drag & drop `.zip` packages, install from local folders or `.zip` URLs, browse Kodi repositories (`addons.xml` / `addons.xml.gz`), resolve dependencies automatically, and check/apply updates automatically in the background.
 - **Direct Streaming & Proxy**:
   - Built-in HTML5 + `hls.js` player with HTTP `Range` seeking support.
