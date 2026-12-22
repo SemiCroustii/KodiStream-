@@ -96,8 +96,8 @@ def _resolve_safe_subpath(base_dir: Path, relative_path: str) -> Path | None:
 
 
 def _other_addon_art_url(path: str, data_dir: Path | None) -> str | None:
-    """URL of an image inside another addon, which a plugin may list items of."""
-    cand = Path(os.path.normpath(path))
+    """URL of an image inside another addon, given its resolved path."""
+    cand = Path(path)
     if cand.suffix.lower() not in _IMAGE_SUFFIXES:
         return None
     for root, route in (
@@ -158,7 +158,8 @@ def _normalize_art_dict(
             normalized = sval
         else:
             is_abs = os.path.isabs(sval)
-            cand_addon = os.path.normpath(sval if is_abs else os.path.join(base_str, sval))
+            # Roots are resolved, so resolve symlinks and Windows short names here too
+            cand_addon = os.path.realpath(sval if is_abs else os.path.join(base_str, sval))
             try:
                 rel_addon = Path(cand_addon).relative_to(base)
                 if os.path.isfile(cand_addon) and os.path.getsize(cand_addon) > 0:
@@ -171,16 +172,15 @@ def _normalize_art_dict(
                     (userdata_base, userdata_str, userdata_prefix),
                     (temp_base, temp_str, "/api/temp-asset?path="),
                 ):
-                    cand = os.path.normpath(sval)
                     try:
-                        rel = Path(cand).relative_to(root_path)
+                        rel = Path(cand_addon).relative_to(root_path)
                         normalized = f"{route_prefix}{quote(rel.as_posix())}"
                         break
                     except ValueError:
                         continue
 
             if normalized is None and is_abs:
-                normalized = _other_addon_art_url(sval, data_dir)
+                normalized = _other_addon_art_url(cand_addon, data_dir)
 
         if _cache is not None:
             _cache[sval] = normalized
