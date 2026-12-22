@@ -22,6 +22,8 @@ from .plugins import PluginManager
 from .stream_url import ParsedStreamUrl, parse_kodi_stream_url
 
 
+# Same condition as HAS_FORK in _WORKER_SCRIPT
+_HAS_FORK = hasattr(os, "fork") and sys.platform != "darwin"
 _PROGRESS_ID = re.compile(r"[A-Za-z0-9]{8,64}")
 
 
@@ -81,9 +83,11 @@ with open(entry_point, "rb") as fp:
 source_text = source_bytes.decode("utf-8", errors="replace")
 compiled_code = compile(source_bytes, entry_point, "exec")
 
-HAS_FORK = hasattr(os, "fork")
+# macOS system libraries can crash in a forked child, e.g. when urllib reads the proxy
+# settings, so macOS runs requests in-process like Windows.
+HAS_FORK = hasattr(os, "fork") and sys.platform != "darwin"
 
-# On POSIX (Linux/macOS/Docker), pre-import leading top-level imports once in the parent
+# With fork (Linux/Docker), pre-import leading top-level imports once in the parent
 # so each forked request runs with warm sys.modules and zero shared-state side effects.
 if HAS_FORK:
     try:
@@ -568,7 +572,7 @@ class PluginRunner:
                 entry_point=meta.entry_point,
                 module_paths=module_paths,
             )
-            was_warm_reused = worker.invocations > 0 and not hasattr(os, "fork")
+            was_warm_reused = worker.invocations > 0 and not _HAS_FORK
             try:
                 resp = worker.execute(
                     base_url=base_url,
@@ -578,7 +582,7 @@ class PluginRunner:
                     timeout=exec_timeout,
                     progress_dir=progress_dir,
                 )
-                # On Windows (no os.fork), if an already-warm in-process worker fails due to
+                # Without fork (Windows, macOS), if an already-warm in-process worker fails due to
                 # module-level state (e.g. duplicate decorator registration), retry cleanly once.
                 if was_warm_reused and int(resp.get("exit_code", 0)) != 0 and attempt == 0:
                     self.invalidate_worker(meta.addon_id)
