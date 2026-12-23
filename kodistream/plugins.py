@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import tempfile
 import zipfile
@@ -16,6 +17,26 @@ from .addon_meta import (
     save_addon_settings,
 )
 from .paths import get_addons_dir, get_data_dir
+
+
+# Dependencies KodiStream replaces itself (kodi_shim, kodi_fallbacks)
+_BUNDLED_MODULES = {
+    "script.common.plugin.cache",
+    "script.module.inputstreamhelper",
+    "script.module.kodi-six",
+    "script.module.six",
+}
+# Dependencies that are Python packages (requirements.txt)
+_PYTHON_PACKAGES = {
+    "script.module.beautifulsoup4": "bs4",
+    "script.module.requests": "requests",
+    "script.module.urllib3": "urllib3",
+}
+
+
+def _is_provided(addon_id: str) -> bool:
+    package = _PYTHON_PACKAGES.get(addon_id)
+    return addon_id in _BUNDLED_MODULES or bool(package and importlib.util.find_spec(package))
 
 
 class AddonInstallError(Exception):
@@ -53,6 +74,7 @@ class PluginManager:
                 if not d.optional
                 and not d.addon_id.startswith("xbmc.python")
                 and d.addon_id not in installed_ids
+                and not _is_provided(d.addon_id)
             ]
             data = asdict(meta)
             data["is_video_plugin"] = meta.is_video_plugin

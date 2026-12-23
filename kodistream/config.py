@@ -26,6 +26,14 @@ class AppConfig:
         return cls(download_dir=str(get_default_downloads_dir(data_dir)))
 
 
+# Same limits as the settings page
+_LIMITS = {
+    "plugin_timeout_seconds": (5, 300),
+    "max_concurrent_segment_downloads": (1, 12),
+    "update_check_interval_minutes": (5, 10080),
+}
+
+
 class ConfigStore:
     """Thread-safe JSON configuration store."""
 
@@ -88,8 +96,13 @@ class ConfigStore:
             data = asdict(self._config)
             for key, value in kwargs.items():
                 if key in data and value is not None:
+                    if key in _LIMITS:
+                        low, high = _LIMITS[key]
+                        value = max(low, min(high, int(value)))
                     data[key] = value
-            if "download_dir" in kwargs and kwargs["download_dir"]:
+            if not str(data["download_dir"]).strip():
+                raise ValueError("The download folder is required.")
+            if kwargs.get("download_dir"):
                 Path(data["download_dir"]).expanduser().mkdir(parents=True, exist_ok=True)
                 data["download_dir"] = str(Path(data["download_dir"]).expanduser().resolve())
             self._config = AppConfig(**data)

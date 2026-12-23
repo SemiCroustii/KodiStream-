@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 from .config import ConfigStore
-from .paths import get_data_dir, sanitize_filename
+from .paths import clean_kodi_text, get_data_dir, sanitize_filename
 from .runner import PluginRunner
 from .stream_url import guess_extension_from_headers, parse_kodi_stream_url
 from .streaming import find_ffmpeg, open_upstream_stream
@@ -113,7 +113,7 @@ class DownloadManager:
         inputs: list | None = None,
     ) -> dict:
         task_id = uuid.uuid4().hex[:12]
-        clean_title = (title or "").strip() or "video"
+        clean_title = clean_kodi_text(title) or "video"
         task = DownloadTask(
             id=task_id,
             title=clean_title,
@@ -151,8 +151,6 @@ class DownloadManager:
             if not task:
                 return None
             if task.status in ("paused", "failed"):
-                self._pause_flags[task_id] = threading.Event()
-                self._cancel_flags[task_id] = threading.Event()
                 task.status = "queued"
                 task.error = ""
                 task.updated_at = time.time()
@@ -171,6 +169,9 @@ class DownloadManager:
                 return None
             self._cancel_flags.setdefault(task_id, threading.Event()).set()
             if task.status not in ("completed",):
+                worker = self._workers.get(task_id)
+                if task.output_path and not (worker and worker.is_alive()):
+                    self._delete_partial(task_id, Path(task.output_path))
                 task.status = "cancelled"
                 task.speed_bps = 0.0
                 task.eta_seconds = None
@@ -187,16 +188,30 @@ class DownloadManager:
             self._save()
             return removed
 
+    @staticmethod
+    def _delete_partial(task_id: str, output_path: Path) -> None:
+        output_path.with_name(output_path.name + ".part").unlink(missing_ok=True)
+        shutil.rmtree(output_path.parent / f".hls_{task_id}", ignore_errors=True)
+
     def _launch_worker(self, task_id: str, inputs: list | None = None) -> None:
-        t = threading.Thread(
-            target=self._run_task,
-            args=(task_id, inputs),
-            daemon=True,
-            name=f"kodi-dl-{task_id}",
-        )
         with self._lock:
+            t = threading.Thread(
+                target=self._run_task,
+                args=(task_id, inputs, self._workers.get(task_id)),
+                daemon=True,
+                name=f"kodi-dl-{task_id}",
+            )
             self._workers[task_id] = t
-        t.start()
+            t.start()
+
+    def _stopped(self, task_id: str, status: str) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task and task.status != "queued":  # else resumed in the meantime
+                task.status = status
+                task.speed_bps = 0.0
+                task.eta_seconds = None
+                self._save()
 
     def _update_task(self, task_id: str, **changes) -> None:
         with self._lock:
@@ -216,11 +231,21 @@ class DownloadManager:
         if pause_ev and pause_ev.is_set():
             raise _DownloadPaused()
 
-    def _run_task(self, task_id: str, inputs: list | None = None) -> None:
+    def _run_task(
+        self,
+        task_id: str,
+        inputs: list | None = None,
+        previous: threading.Thread | None = None,
+    ) -> None:
+        if previous:
+            previous.join()  # Paused, but may still be writing to the same file
         with self._lock:
             task = self._tasks.get(task_id)
-            if not task:
+            if not task or task.status != "queued":
                 return
+            if previous:
+                self._pause_flags[task_id] = threading.Event()
+                self._cancel_flags[task_id] = threading.Event()
             source_url = task.source_url
             existing_resolved = task.resolved_url
             existing_headers = dict(task.headers)
@@ -241,7 +266,7 @@ class DownloadManager:
                     )
                 parsed = parse_kodi_stream_url(res["raw_url"], extra_headers=existing_headers)
                 if (existing_title == "video" or not existing_title) and res.get("meta", {}).get("label"):
-                    existing_title = res["meta"]["label"]
+                    existing_title = clean_kodi_text(res["meta"]["label"])
             else:
                 parsed = parse_kodi_stream_url(source_url, extra_headers=existing_headers)
 
@@ -255,12 +280,12 @@ class DownloadManager:
             )
 
             target_path = self._determine_output_path(
+                task_id,
                 explicit_output=explicit_output,
                 title=existing_title,
                 url=parsed.url,
                 is_hls=parsed.is_hls,
             )
-            self._update_task(task_id, output_path=str(target_path))
 
             if parsed.is_hls:
                 self._download_hls(task_id, parsed.url, parsed.headers, target_path)
@@ -275,9 +300,9 @@ class DownloadManager:
                 eta_seconds=0.0,
             )
         except _DownloadPaused:
-            self._update_task(task_id, status="paused", speed_bps=0.0, eta_seconds=None)
+            self._stopped(task_id, "paused")
         except _DownloadCancelled:
-            self._update_task(task_id, status="cancelled", speed_bps=0.0, eta_seconds=None)
+            self._stopped(task_id, "cancelled")
         except Exception as exc:
             self._update_task(
                 task_id,
@@ -289,6 +314,7 @@ class DownloadManager:
 
     def _determine_output_path(
         self,
+        task_id: str,
         *,
         explicit_output: str,
         title: str,
@@ -309,11 +335,25 @@ class DownloadManager:
         if stem.lower().endswith(ext.lower()):
             stem = stem[: -len(ext)]
 
-        candidate = dl_dir / f"{stem}{ext}"
-        counter = 1
-        while candidate.exists():
-            candidate = dl_dir / f"{stem}_{counter}{ext}"
-            counter += 1
+        with self._lock:
+            # Other downloads may not have written their file yet
+            taken = {
+                t.output_path
+                for t in self._tasks.values()
+                if t.id != task_id and t.status not in ("completed", "cancelled")
+            }
+            candidate = dl_dir / f"{stem}{ext}"
+            counter = 1
+            while (
+                candidate.exists()
+                or candidate.with_name(candidate.name + ".part").exists()
+                or str(candidate) in taken
+            ):
+                candidate = dl_dir / f"{stem}_{counter}{ext}"
+                counter += 1
+            if task_id in self._tasks:
+                self._tasks[task_id].output_path = str(candidate)
+                self._save()
         return candidate
 
     def _download_direct(
@@ -382,7 +422,12 @@ class DownloadManager:
 
             with open(part_path, mode) as fp:
                 while True:
-                    self._check_control(task_id)
+                    try:
+                        self._check_control(task_id)
+                    except _DownloadCancelled:
+                        fp.close()
+                        part_path.unlink(missing_ok=True)
+                        raise
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -405,6 +450,13 @@ class DownloadManager:
                             eta_seconds=round(eta, 1) if eta is not None else None,
                         )
                         last_report = now
+
+        if downloaded < total_bytes:
+            self._update_task(task_id, downloaded_bytes=downloaded, total_bytes=total_bytes)
+            raise RuntimeError(
+                f"The server stopped after {downloaded} of {total_bytes} bytes. "
+                "Use Resume / Retry to download the rest."
+            )
 
         shutil.move(str(part_path), str(target_path))
         final_size = target_path.stat().st_size if target_path.exists() else downloaded

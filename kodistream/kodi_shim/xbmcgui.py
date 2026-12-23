@@ -239,7 +239,18 @@ class Dialog:
         has_val, value = STATE.pop_input()
         if has_val:
             return bool(value)
-        return True
+        STATE.request_prompt(
+            {
+                "type": "select",
+                "heading": str(heading),
+                "message": str(message),
+                "options": [
+                    {"index": 1, "label": str(yeslabel or "Yes")},
+                    {"index": 0, "label": str(nolabel or "No")},
+                ],
+            }
+        )
+        return False
 
     def input(
         self,
@@ -262,6 +273,9 @@ class Dialog:
             }
         )
         return ""
+
+    def numeric(self, type: int, heading: str, defaultt: str = "", bHiddenInput: bool = False) -> str:
+        return self.input(heading, defaultt, option=ALPHANUM_HIDE_INPUT if bHiddenInput else 0)
 
     def select(
         self,

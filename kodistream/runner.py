@@ -38,6 +38,7 @@ class PluginRunResult:
     succeeded: bool = True
     content: str = ""
     category: str = ""
+    cache_to_disc: bool = True
     items: list[dict] = field(default_factory=list)
     resolved_url: dict | None = None
     notifications: list[dict] = field(default_factory=list)
@@ -610,6 +611,7 @@ class PluginRunner:
             succeeded=bool(data.get("succeeded", exit_code == 0)),
             content=data.get("content", ""),
             category=data.get("category", ""),
+            cache_to_disc=bool(data.get("cache_to_disc", True)),
             items=data.get("items", []),
             resolved_url=data.get("resolved_url"),
             notifications=data.get("notifications", []),

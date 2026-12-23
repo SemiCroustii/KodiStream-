@@ -13,16 +13,21 @@
     activeStream: null,
     downloadsTimer: null,
     pendingPromptAction: null,
+    browseRun: 0,
+    abandonBrowse: null,
     activeSettingsAddonId: null,
     activeSettingsSchema: [],
   };
+
+  // Listings a plugin allows to keep, so that going back does not run it again
+  const listingCache = new Map();
 
   const $ = (sel) => document.querySelector(sel);
 
   function toast(message, kind = "info") {
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
-    el.textContent = message;
+    el.textContent = cleanKodiText(message);
     $("#toast-container").appendChild(el);
     setTimeout(() => el.remove(), 4200);
   }
@@ -119,12 +124,24 @@
     }
     const qs = params.toString();
     const nextHash = `#/${viewName}${qs ? `?${qs}` : ""}`;
+    // The breadcrumbs, for the browser's back button and for reloading the page
+    const saved = viewName === "browse" && state.currentDir
+      ? { history: state.history.map(withoutSecrets), inputs: withoutSecrets(state.currentDir).inputs }
+      : null;
     if (window.location.hash !== nextHash) {
-      window.history.pushState(null, "", nextHash);
+      window.history.pushState(saved, "", nextHash);
+    } else {
+      window.history.replaceState(saved, "", nextHash);
     }
   }
 
+  function withoutSecrets(dir) {
+    return { url: dir.url, label: dir.label, inputs: dir.secret ? [] : dir.inputs };
+  }
+
   async function restoreFromHash() {
+    $("#prompt-modal").classList.add("hidden");
+    const saved = window.history.state;
     const raw = (window.location.hash || "#/browse").replace(/^#\/?/, "");
     const [routePart, queryPart] = raw.split("?", 2);
     const viewName = ["browse", "repos", "direct", "downloads", "settings"].includes(routePart)
@@ -140,7 +157,11 @@
       if (pluginUrl && pluginUrl.startsWith("plugin://")) {
         state.currentAddonId = addonId || pluginUrl.slice("plugin://".length).split("/")[0];
         renderAddons();
-        await browseUrl(pluginUrl, label, [], false, false);
+        await browseUrl(pluginUrl, label, saved?.inputs || [], {
+          history: saved?.history || [],
+          syncHash: false,
+          useCache: true,
+        });
       }
     } else if (viewName === "repos") {
       const repoId = params.get("repo");
@@ -196,7 +217,8 @@
   // ---- Addons ----
   async function loadAddons() {
     const data = await api("/api/addons");
-    state.addons = data.addons || [];
+    state.addons = (data.addons || []).map((a) => ({ ...a, name: cleanKodiText(a.name) }));
+    listingCache.clear();
     renderAddons();
   }
 
@@ -267,6 +289,7 @@
       toast(`Removed ${addon.name}`, "success");
       if (state.currentAddonId === addon.addon_id) {
         state.currentAddonId = null;
+        state.currentDir = null;
         state.history = [];
         $("#browse-content").innerHTML = `<div class="empty-state"><p>Plugin removed.</p></div>`;
       }
@@ -280,36 +303,30 @@
   function openPluginRoot(addon) {
     switchView("browse", false);
     state.currentAddonId = addon.addon_id;
-    state.history = [];
     renderAddons();
-    browseUrl(`plugin://${addon.addon_id}/`, addon.name, [], false, true);
+    browseUrl(`plugin://${addon.addon_id}/`, addon.name, [], { history: [] });
   }
 
-  async function browseUrl(pluginUrl, label, inputs = [], pushHistory = true, syncHash = true) {
-    setBrowseLoading(true, `Loading ${cleanKodiText(label || "directory")}…`);
-    // crypto.randomUUID is missing when the UI is opened over plain HTTP from another device
-    const progressId = Array.from({ length: 3 }, () => Math.random().toString(36).slice(2, 10).padEnd(8, "0")).join("");
-    const stopProgress = watchBrowseProgress(progressId);
-    try {
-      const data = await api("/api/browse", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: pluginUrl, inputs, progress_id: progressId }),
-      });
+  // history: the directories above this one, by default those of the current one plus itself
+  async function browseUrl(pluginUrl, label, inputs = [], options = {}) {
+    const { history = null, syncHash = true, useCache = false, secret = false } = options;
+    // Only the last request may change the page. An earlier one, like a long search, is cancelled.
+    const run = ++state.browseRun;
+    state.abandonBrowse?.();
+    state.abandonBrowse = null;
+    $("#prompt-modal").classList.add("hidden");
 
-      if (data.prompt) {
-        openPromptModal(data.prompt, (answer) => {
-          browseUrl(pluginUrl, label, [...inputs, answer], pushHistory, syncHash);
-        });
-        return;
-      }
-
-      if (pushHistory && state.currentDir) {
-        state.history.push(state.currentDir);
-      }
-      const cleanLabel = cleanKodiText(label || data.category || data.addon_name);
-      state.currentDir = { url: pluginUrl, label: cleanLabel, inputs };
-      if (syncHash) {
+    const show = (data) => {
+      // What was typed may lead to a page with its own name, such as the search keyword
+      const cleanLabel = cleanKodiText(
+        (inputs.length && data.category) || label || data.category || data.addon_name
+      );
+      const above = state.currentDir ? [...state.history, state.currentDir] : state.history;
+      // A plugin may answer a prompt with the page it was opened from, such as its menu
+      const samePage = inputs.length && state.currentDir?.label === cleanLabel;
+      state.history = history || (samePage ? state.history : above);
+      state.currentDir = { url: pluginUrl, label: cleanLabel, inputs, secret };
+      if (syncHash && $("#view-browse").classList.contains("active")) {
         updateUrlHash("browse", {
           addonId: data.addon_id || state.currentAddonId,
           url: pluginUrl,
@@ -317,12 +334,63 @@
         });
       }
       renderBrowseResult(data);
-    } catch (err) {
-      toast(err.message, "error");
-    } finally {
-      stopProgress();
+    };
+
+    const cacheKey = JSON.stringify([pluginUrl, inputs]);
+    if (useCache && listingCache.has(cacheKey)) {
       setBrowseLoading(false);
+      show(listingCache.get(cacheKey));
+      return;
     }
+
+    setBrowseLoading(true, `Loading ${cleanKodiText(label || "directory")}…`);
+    // crypto.randomUUID is missing when the UI is opened over plain HTTP from another device
+    const progressId = Array.from({ length: 3 }, () => Math.random().toString(36).slice(2, 10).padEnd(8, "0")).join("");
+    const stopProgress = watchBrowseProgress(progressId);
+    state.abandonBrowse = () => {
+      stopProgress();
+      fetch(`/api/progress/${progressId}/cancel`, { method: "POST" }).catch(() => {});
+    };
+    try {
+      const data = await api("/api/browse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: pluginUrl, inputs, progress_id: progressId }),
+      });
+
+      if (run !== state.browseRun) return;
+
+      if (data.prompt) {
+        openPromptModal(data.prompt, (answer) => {
+          browseUrl(pluginUrl, label, [...inputs, answer], {
+            history,
+            syncHash,
+            secret: secret || Boolean(data.prompt.hidden),
+          });
+        });
+        return;
+      }
+
+      listingCache.delete(cacheKey);
+      if (data.cache_to_disc && data.succeeded && data.items?.length) {
+        listingCache.set(cacheKey, data);
+        if (listingCache.size > 10) listingCache.delete(listingCache.keys().next().value);
+      }
+      show(data);
+    } catch (err) {
+      if (run === state.browseRun) toast(err.message, "error");
+    } finally {
+      if (run === state.browseRun) {
+        state.abandonBrowse = null;
+        stopProgress();
+        setBrowseLoading(false);
+      }
+    }
+  }
+
+  function openHistory(crumbs, idx) {
+    const { url, label, inputs, secret } = crumbs[idx];
+    browseUrl(url, label, inputs || [], { history: crumbs.slice(0, idx), useCache: true, secret });
   }
 
   function renderBrowseResult(data) {
@@ -339,9 +407,7 @@
       btn.textContent = c.label;
       btn.addEventListener("click", () => {
         if (idx === crumbs.length - 1) return;
-        state.history = crumbs.slice(0, idx);
-        state.currentDir = null;
-        browseUrl(c.url, c.label, c.inputs || [], false);
+        openHistory(crumbs, idx);
       });
       bcEl.appendChild(btn);
       if (idx < crumbs.length - 1) {
@@ -354,7 +420,9 @@
     // Notifications banner
     const banner = $("#plugin-banner");
     if (data.notifications?.length) {
-      banner.textContent = data.notifications.map((n) => `${n.heading}: ${n.message}`).join(" | ");
+      banner.textContent = data.notifications
+        .map((n) => cleanKodiText(`${n.heading}: ${n.message}`))
+        .join(" | ");
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
@@ -407,10 +475,10 @@
         const openBtn = document.createElement("button");
         openBtn.className = "btn btn-secondary btn-sm";
         openBtn.textContent = "Open Folder";
-        openBtn.addEventListener("click", () => browseUrl(item.url, cleanLabel, [], true));
+        openBtn.addEventListener("click", () => browseUrl(item.url, cleanLabel));
         actions.appendChild(openBtn);
         card.querySelector(".media-thumb").addEventListener("click", () => {
-          browseUrl(item.url, cleanLabel, [], true);
+          browseUrl(item.url, cleanLabel);
         });
       } else {
         const streamBtn = document.createElement("button");
@@ -655,7 +723,7 @@
 
       card.innerHTML = `
         <div class="dl-top">
-          <div class="dl-title">${escapeHtml(t.title)}</div>
+          <div class="dl-title">${escapeHtml(cleanKodiText(t.title))}</div>
           <span class="status-pill status-${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${t.progress || 0}%"></div></div>
@@ -754,7 +822,7 @@
   // ---- Repositories & Updates ----
   async function loadRepositories() {
     const data = await api("/api/repos");
-    state.repositories = data.repositories || [];
+    state.repositories = (data.repositories || []).map((r) => ({ ...r, name: cleanKodiText(r.name) }));
     renderRepositories();
   }
 
@@ -954,7 +1022,7 @@
       row.innerHTML = `
         <div>
           <strong>${escapeHtml(cleanKodiText(u.name))}</strong>
-          <div class="muted" style="font-size:12px;">${escapeHtml(u.addon_id)}: ${escapeHtml(u.installed_version)} → <strong>${escapeHtml(u.available_version)}</strong> (${escapeHtml(u.repo_name)})</div>
+          <div class="muted" style="font-size:12px;">${escapeHtml(u.addon_id)}: ${escapeHtml(u.installed_version)} → <strong>${escapeHtml(u.available_version)}</strong> (${escapeHtml(cleanKodiText(u.repo_name))})</div>
         </div>
         <button class="btn btn-accent btn-sm">⬆ Update</button>
       `;
@@ -968,6 +1036,7 @@
           });
           toast(`Updated ${u.name} to ${u.available_version}`, "success");
           await Promise.all([loadAddons(), loadUpdates()]);
+          if (state.activeRepoId) await openRepositoryCatalog(state.activeRepoId, false);
         } catch (err) {
           toast(err.message, "error");
         } finally {
@@ -997,7 +1066,9 @@
   // ---- Interactive Prompt Modal ----
   function openPromptModal(prompt, onSubmit) {
     state.pendingPromptAction = onSubmit;
-    $("#prompt-heading").textContent = prompt.heading || "Input Required";
+    $("#prompt-heading").textContent = cleanKodiText(prompt.heading) || "Input Required";
+    $("#prompt-message").textContent = cleanKodiText(prompt.message);
+    $("#prompt-message").classList.toggle("hidden", !prompt.message);
     const body = $("#prompt-body");
     body.innerHTML = "";
 
@@ -1005,7 +1076,7 @@
       (prompt.options || []).forEach((opt) => {
         const btn = document.createElement("button");
         btn.className = "select-option";
-        btn.textContent = opt.label;
+        btn.textContent = cleanKodiText(opt.label);
         btn.addEventListener("click", () => {
           $("#prompt-modal").classList.add("hidden");
           onSubmit(opt.index);
@@ -1043,7 +1114,7 @@
     const data = await api(`/api/addons/${encodeURIComponent(addonId)}/settings`);
     state.activeSettingsAddonId = addonId;
     state.activeSettingsSchema = data.schema || [];
-    $("#addon-settings-title").textContent = `${data.name} — Settings`;
+    $("#addon-settings-title").textContent = `${cleanKodiText(data.name)} — Settings`;
 
     const body = $("#addon-settings-body");
     body.innerHTML = "";
@@ -1124,6 +1195,10 @@
   }
 
   // ---- Bind Events ----
+  window.addEventListener("unhandledrejection", (e) => {
+    toast(e.reason?.message || "Request failed", "error");
+  });
+
   document.addEventListener("DOMContentLoaded", async () => {
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -1134,15 +1209,12 @@
     $("#btn-save-config").addEventListener("click", saveConfig);
 
     $("#btn-back").addEventListener("click", () => {
-      const prev = state.history.pop();
-      if (prev) {
-        state.currentDir = null;
-        browseUrl(prev.url, prev.label, prev.inputs || [], false);
-      }
+      if (state.history.length) openHistory(state.history, state.history.length - 1);
     });
     $("#btn-reload-dir").addEventListener("click", () => {
       if (state.currentDir) {
-        browseUrl(state.currentDir.url, state.currentDir.label, state.currentDir.inputs || [], false);
+        const { url, label, inputs, secret } = state.currentDir;
+        browseUrl(url, label, inputs || [], { history: state.history, secret });
       }
     });
     $("#btn-toggle-logs").addEventListener("click", () => {
@@ -1315,6 +1387,7 @@
         });
         toast("Updates applied", "success");
         await Promise.all([loadAddons(), loadUpdates()]);
+        if (state.activeRepoId) await openRepositoryCatalog(state.activeRepoId, false);
       } catch (err) {
         toast(err.message, "error");
       } finally {

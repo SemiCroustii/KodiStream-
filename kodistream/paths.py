@@ -113,6 +113,17 @@ def translate_special_path(
 _INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
+def clean_kodi_text(text: str) -> str:
+    """Remove Kodi formatting such as [COLOR red] from a label."""
+    text = re.sub(r"\[CR\]", " ", text or "", flags=re.IGNORECASE)
+    return re.sub(
+        r"\[/?(?:COLOR|B|I|LIGHT|UPPERCASE|LOWERCASE|CAPITALIZE)(?:\s+[^\]]+)?\]",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
 def sanitize_filename(name: str, fallback: str = "video") -> str:
     """Return a cross-platform safe filename."""
     cleaned = _INVALID_FILENAME_CHARS.sub("_", (name or "").strip())

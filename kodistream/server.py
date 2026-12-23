@@ -19,7 +19,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import ConfigStore
 from .downloader import DownloadManager
-from .paths import get_addon_data_dir, get_addons_dir, get_data_dir, get_temp_dir, get_userdata_dir
+from .paths import (
+    clean_kodi_text,
+    get_addon_data_dir,
+    get_addons_dir,
+    get_data_dir,
+    get_temp_dir,
+    get_userdata_dir,
+)
 from .plugins import AddonInstallError, PluginManager
 from .repositories import RepositoryError, RepositoryManager
 from .runner import PluginExecutionError, PluginRunner
@@ -30,6 +37,7 @@ from .streaming import (
     encode_target_url,
     find_ffmpeg,
     generate_m3u_playlist,
+    has_display,
     launch_external_player,
     open_upstream_stream,
     rewrite_m3u8_manifest,
@@ -191,6 +199,8 @@ def _normalize_art_dict(
 
 def _open_path_in_os_explorer(target_path: Path) -> None:
     folder = target_path if target_path.is_dir() else target_path.parent
+    if not has_display():
+        raise FileNotFoundError(f"KodiStream can't open a folder window here. The folder is {folder}")
     system = platform.system()
     if system == "Windows":
         if target_path.is_file():
@@ -650,6 +660,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                         "succeeded": run_res.succeeded,
                         "content": run_res.content,
                         "category": run_res.category,
+                        "cache_to_disc": run_res.cache_to_disc,
                         "items": items,
                         "resolved_url": run_res.resolved_url,
                         "notifications": run_res.notifications,
@@ -677,7 +688,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 merged_headers = dict(res.get("headers") or {})
                 merged_headers.update(headers)
                 meta = res.get("meta") or {}
-                resolved_title = meta.get("label") or title
+                resolved_title = clean_kodi_text(meta.get("label") or title)
                 session = self.ctx.streams.register(
                     res["url"],
                     headers=merged_headers,
@@ -907,8 +918,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 timeout=30,
             )
         except urllib.error.HTTPError as exc:
-            self.send_response(exc.code)
-            self.end_headers()
+            self._send_error_json(f"Upstream stream error: {exc}", exc.code)
             return
         except Exception as exc:
             self._send_error_json(f"Upstream stream error: {exc}", 502)
@@ -970,7 +980,11 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 if not self._safe_write(chunk):
+                    self.close_connection = True
                     break
+            if getattr(resp, "length", None):
+                # Upstream stopped early: close, or the player waits forever for the rest
+                self.close_connection = True
 
     def _handle_ffmpeg_transcode(self, token: str) -> None:
         session = self.ctx.streams.get(token)
@@ -1002,7 +1016,7 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
             ]
         )
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "video/mp4")
@@ -1019,12 +1033,8 @@ class KodiRequestHandler(BaseHTTPRequestHandler):
                 if not self._safe_write(chunk):
                     break
         finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            proc.kill()
+            proc.wait()
 
 
 class KodiHTTPServer(ThreadingHTTPServer):

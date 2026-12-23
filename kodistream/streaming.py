@@ -154,8 +154,17 @@ def find_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
+def has_display() -> bool:
+    """False where a window can't be shown, such as in Docker."""
+    return platform.system() != "Linux" or bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
 def detect_external_players() -> list[dict[str, str]]:
     """Detect installed external video players across Windows, macOS, and Linux."""
+    if not has_display():
+        return []
     found: list[dict[str, str]] = []
     seen_paths: set[str] = set()
     system = platform.system()
@@ -228,8 +237,8 @@ def launch_external_player(
 
     if not chosen:
         raise FileNotFoundError(
-            "No external media player found (tried mpv, vlc, ffplay). "
-            "Install VLC or mpv, or stream directly in the built-in web player."
+            "No external media player found (tried mpv, vlc, ffplay; none can be used in Docker). "
+            "Use the built-in web player, or open its .m3u file in your own player."
         )
 
     pid = chosen["id"]
@@ -271,7 +280,8 @@ def launch_external_player(
     else:
         popen_kwargs["start_new_session"] = True
 
-    subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    threading.Thread(target=proc.wait, daemon=True).start()  # Leaves no zombie process
     return {"player": chosen["name"], "path": exe, "url": parsed.url}
 
 

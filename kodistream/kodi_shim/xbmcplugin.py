@@ -62,6 +62,7 @@ def endOfDirectory(
     cacheToDisc: bool = True,
 ) -> None:
     STATE.succeeded = bool(succeeded)
+    STATE.cache_to_disc = bool(cacheToDisc)
 
 
 def setResolvedUrl(handle: int, succeeded: bool, listitem) -> None:

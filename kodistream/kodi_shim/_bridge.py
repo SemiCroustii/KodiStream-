@@ -52,6 +52,7 @@ class _RuntimeState:
         self.succeeded = True
         self.content = ""
         self.category = ""
+        self.cache_to_disc = True
         self.notifications = []
         self.logs = []
         self.prompt = None
@@ -100,6 +101,7 @@ class _RuntimeState:
             "succeeded": self.succeeded,
             "content": self.content,
             "category": self.category,
+            "cache_to_disc": self.cache_to_disc,
             "items": self.items,
             "resolved_url": self.resolved_url,
             "notifications": self.notifications,

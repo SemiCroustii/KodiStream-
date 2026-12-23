@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import tempfile
@@ -16,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from kodistream.addon_meta import compare_versions, is_newer_version, parse_addon_xml
+from kodistream.config import ConfigStore
 from kodistream.downloader import DownloadManager
 from kodistream.paths import sanitize_filename, translate_special_path
 from kodistream.plugins import AddonInstallError, PluginManager
@@ -419,6 +421,141 @@ xbmcplugin.addDirectoryItem(1, 'https://example.com/v.mp4', item)
         self.assertEqual(call("/api/progress/abcdef123456"), {"active": False})
         self.assertFalse(call("/api/progress/abcdef123456/cancel", {})["canceled"])
         self.assertEqual(call("/api/progress/..%2F..%2Fabcdefgh"), {"active": False})
+
+    def test_confirmation_numeric_and_listing_details(self) -> None:
+        folder = Path(self._tmp.name) / "src_dialogs" / "plugin.video.dialogs"
+        folder.mkdir(parents=True)
+        (folder / "addon.xml").write_text(
+            '<addon id="plugin.video.dialogs" name="Dialogs" version="1.0.0" provider-name="Test">'
+            '<requires><import addon="script.module.kodi-six"/><import addon="script.module.nothere"/></requires>'
+            '<extension point="xbmc.python.pluginsource" library="default.py"/></addon>',
+            encoding="utf-8",
+        )
+        (folder / "default.py").write_text(
+            """import sys
+import xbmcgui, xbmcplugin
+dlg = xbmcgui.Dialog()
+if 'numeric' in sys.argv[2]:
+    answer = dlg.numeric(0, 'Page')
+else:
+    answer = dlg.yesno('Warning', 'Delete everything?')
+xbmcplugin.setPluginCategory(1, 'Answered')
+xbmcplugin.addDirectoryItem(1, 'https://example.com/v.mp4', xbmcgui.ListItem(repr(answer)))
+xbmcplugin.endOfDirectory(1, cacheToDisc=False)
+""",
+            encoding="utf-8",
+        )
+        pm = PluginManager(self.data_dir)
+        pm.install_folder(folder)
+        self.assertEqual(pm.list_addons()[0]["missing_dependencies"], ["script.module.nothere"])
+        runner = PluginRunner(plugin_manager=pm, data_dir=self.data_dir)
+        self.addCleanup(runner.shutdown_workers)
+
+        url = "plugin://plugin.video.dialogs/"
+        asked = runner.run(url)
+        self.assertEqual(asked.items, [])
+        self.assertEqual(asked.prompt["message"], "Delete everything?")
+        self.assertEqual([o["index"] for o in asked.prompt["options"]], [1, 0])
+        self.assertEqual(runner.run(url, inputs=[0]).items[0]["label"], "False")
+        yes = runner.run(url, inputs=[1])
+        self.assertEqual(yes.items[0]["label"], "True")
+        self.assertEqual((yes.category, yes.cache_to_disc), ("Answered", False))
+        self.assertEqual(runner.run(url + "?numeric", inputs=["12"]).items[0]["label"], "'12'")
+
+    def test_settings_limits(self) -> None:
+        store = ConfigStore(self.data_dir)
+        cfg = store.update(plugin_timeout_seconds=1, max_concurrent_segment_downloads=99)
+        self.assertEqual((cfg.plugin_timeout_seconds, cfg.max_concurrent_segment_downloads), (5, 12))
+        with self.assertRaises(ValueError):
+            store.update(download_dir="")
+        self.assertEqual(store.get().download_dir, cfg.download_dir)
+
+    def test_interrupted_streams_and_downloads(self) -> None:
+        payload = bytes(range(256)) * 4096  # 1 MB
+        cut = threading.Event()
+        cut.set()
+
+        class Flaky(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/error.mp4":
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start = int((self.headers.get("Range") or "bytes=0-")[6:].split("-")[0])
+                self.send_response(206 if start else 200)
+                if start:
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                if self.path == "/cut.mp4" and cut.is_set():
+                    self.wfile.write(payload[start : start + 300_000])
+                    self.close_connection = True
+                    return
+                try:
+                    for pos in range(start, len(payload), 32768):
+                        self.wfile.write(payload[pos : pos + 32768])
+                        if self.path == "/slow.mp4":
+                            time.sleep(0.03)
+                except OSError:
+                    self.close_connection = True
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        base = f"http://127.0.0.1:{upstream.server_address[1]}"
+
+        # The proxy answers completely or closes the connection, so that players don't wait forever
+        server = create_server("127.0.0.1", 0, data_dir=self.data_dir)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name, status in (("error", 503), ("cut", 200)):
+            token = server.app_ctx.streams.register(f"{base}/{name}.mp4").token
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("GET", f"/api/proxy/{token}")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, status)
+            if status == 200:
+                with self.assertRaises(http.client.IncompleteRead):
+                    resp.read()
+            else:
+                resp.read()
+
+        dm = DownloadManager(data_dir=self.data_dir)
+        self.addCleanup(dm.runner.shutdown_workers)
+        dm.config.update(download_dir=str(self.dl_dir))
+
+        # A partial file is not a completed download, and can be resumed
+        task = dm.start_download(f"{base}/cut.mp4", title="[COLOR red]Cut[/COLOR]")
+        final = self._wait_download(dm, task["id"])
+        self.assertEqual((final["title"], final["status"]), ("Cut", "failed"))
+        cut.clear()
+        dm.resume(task["id"])
+        final = self._wait_download(dm, task["id"])
+        self.assertEqual(final["status"], "completed", final["error"])
+        self.assertEqual(Path(final["output_path"]).read_bytes(), payload)
+
+        # Same title at the same time, paused and resumed at once, and cancelled
+        first = dm.start_download(f"{base}/slow.mp4", title="Slow")
+        second = dm.start_download(f"{base}/slow.mp4", title="Slow")
+        time.sleep(0.3)
+        dm.pause(first["id"])
+        dm.resume(first["id"])
+        dm.cancel(second["id"])
+        final = self._wait_download(dm, first["id"])
+        self.assertEqual(final["status"], "completed", final["error"])
+        self.assertEqual(Path(final["output_path"]).read_bytes(), payload)
+        dm._workers[second["id"]].join(timeout=5)
+        self.assertEqual(dm.get_task(second["id"])["status"], "cancelled")
+        self.assertEqual(sorted(p.name for p in self.dl_dir.iterdir()), ["Cut.mp4", Path(final["output_path"]).name])
 
     def test_kodi_builtin_addons_window_and_fallbacks(self) -> None:
         plug_dir = Path(self._tmp.name) / "src_compat" / "plugin.video.compat"
